@@ -150,10 +150,10 @@ echo "==> patchelfing ELF binaries (no /lib64 in the sandbox)"
 # Static ELFs with nothing dynamic to patch are skipped.
 #
 # The absolute /nix/store paths are valid on the host too: the sandbox
-# is bubblewrap on the same machine and store. But the SDK dir is only
-# the same $HOME-relative *path* on both sides — a separate physical
-# copy each (mysbx state dir vs the host's real home), so the host's
-# copy needs its own (identical) patch: run `just sdk` there once.
+# is bubblewrap on the same machine and store. The SDK dir is the
+# host's real directory bind-mounted at the same $HOME-relative path
+# both sides (a mysbx state dir — see AGENTS.md), so the host's flash
+# runs execute exactly the binaries patched here.
 USRLIB="$SDK_DIR/sysroots/x86_64-pokysdk-linux/usr/lib"
 SYSLIB="$SDK_DIR/sysroots/x86_64-pokysdk-linux/lib"
 RPATH="$GLIBC/lib:$NCURSES/lib:$USRLIB:$SYSLIB"

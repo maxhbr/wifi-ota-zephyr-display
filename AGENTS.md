@@ -1,9 +1,10 @@
 # Agent environment: mysbx sandbox, no serial access
 
 Work on this repository is often executed by a coding agent inside a
-mysbx sandbox (backend: bubblewrap on host p14, multiplexer herdr).
-The sandbox matters for one thing above all: **the agent has no USB
-and no serial access to the board.**
+mysbx sandbox (backend: bubblewrap on host p14, multiplexer herdr;
+config in `.mysbx/config.toml`). The sandbox matters above all for
+one thing: **the agent has no USB and no serial access to the
+board.**
 
 ## What that means
 
@@ -12,35 +13,68 @@ and no serial access to the board.**
   debug probes, no SWD.
 - Everything up to the physical probe works sandbox-side and is the
   agent's job: `just build` / `scripts/build.sh` (the Zephyr toolchain
-  runs fine here), `just sdk` (the SDK assembly is a plain HTTPS
-  download), editing code, running `west`.
+  runs fine here), `just sdk` / `just keys` (plain HTTPS downloads and
+  key generation), editing code, running `west`.
 - Everything past the physical probe is the **human's job**, run from
   the host: `just flash` (`scripts/flash.sh`, openocd over the onboard
-  STLINK-V3E) and the console (`tio /dev/ttyACM0`, 115200 8N1). The
-  agent cannot run these and must not try — openocd inside the sandbox
-  ends at "no ST-Link found / probe wait", which is the expected
-  verification boundary, not a bug.
+  STLINK-V3E) and the console (`just attach-60s`,
+  `tio /dev/ttyACM0`, 115200 8N1). The agent cannot run these and must
+  not try — openocd inside the sandbox ends at "Error: open failed"
+  (no probe), which is the expected verification boundary, not a bug.
 
 ## How the agent should verify flash-related work
 
 Verify up to that boundary: the build completes, the SDK is assembled
-and marker-complete, `west flash` reaches the openocd probe wait with
-the `stm32h7b3i_dk` target config. Then hand the hardware step to the
-human ("run `just flash` on the host and report what the console
-shows") instead of claiming success or retrying.
+and marker-complete, the signed image header is sane
+(`just imginfo`), `west flash` reaches the openocd probe wait with the
+board's `support/openocd.cfg`. Then hand the hardware step to the
+human ("run `just flash-console-60s` on the host and report what the
+console shows") instead of claiming success or retrying.
 
 ## Persistence context (mysbx)
 
-- The repository is the host's live checkout, bound read-write: every
-  commit is host state immediately. Finish work by committing.
-- Only host-backed binds survive the sandbox's exit: the repo, its
-  worktrees sibling, and the configured state directories — here
-  `~/.local/share/zephyr-sdk` (the assembled Zephyr SDK) and the
-  caches under `~/.cache/zephyr`. Both resolve to the same
-  `$HOME`-relative path sandbox-side and host-side, so the SDK fetched
-  here is the one `just flash` uses there.
-- Everything else in the sandbox home is a tmpfs that dies with the
-  run; scratch files are not a place to leave results.
+- **The sandbox home is a tmpfs** that dies with the run. Only
+  host-backed binds survive: the repo, its `__worktrees` sibling, and
+  the state dirs configured in `.mysbx/config.toml`
+  (`~/.local/share/zephyr-sdk`, `~/.cache/zephyr`).
+- **The state dirs are bind-mounts of the host's real directories**
+  (`subvol=/@home`), not copies: `$HOME/.local/share/zephyr-sdk`
+  sandbox-side and `/home/mhuber/.local/share/zephyr-sdk` host-side
+  are the *same physical storage*. The SDK assembled (and repaired)
+  here is bit-for-bit what `just flash` executes there. Same for the
+  west/Kconfig caches under `~/.cache/zephyr`.
+- **The repo is the host's live checkout, bound read-write**: every
+  commit is host state immediately — finish work by committing. The
+  shared `build/` directory is why a host-side build and a
+  sandbox-side build poison each other's `CMakeCache.txt` (different
+  `ZEPHYR_SDK_INSTALL_DIR` spellings: `/home/mhuber/...` vs
+  `/mysbx-home/...`); `scripts/build.sh` detects the mismatch and
+  pristine-rebuilds, so an unexpected full reconfigure after a host
+  run is the mechanism working, not a bug.
+- `/nix/store` is the host's store (read-only bind): absolute store
+  paths the scripts bake in (SDK rpaths, `.#python-env`) are valid on
+  both sides.
+- Everything else in the sandbox home dies with the run; scratch
+  files are not a place to leave results.
+
+## Sandbox quirks the agent must know (learned the hard way)
+
+- **nix launcher wrappers pollute PATH**: the profile's `west` AND the
+  pythonEnv's own `bin/west` prepend their own python bins to PATH
+  when they run. Sysbuild child images (mcuboot) resolve `python3`
+  via PATH only and pick a bare python without jsonschema →
+  `Error finding board` in `boards.cmake`. The scripts therefore run
+  west as `python3 -m west` of the pythonEnv interpreter
+  (see `scripts/build.sh`); do the same in any manual `west` call
+  after `. scripts/zephyr-env.sh`.
+- **The pythonEnv memo can go stale**: `~/.local/share/zephyr-sdk/
+  0.17.4/python-env` is an out-link to the flake's `.#python-env`.
+  After changing flake python deps, the old link still resolves —
+  `scripts/zephyr-env.sh` re-validates it against the current build
+  and re-links when it drifted.
+- **Network** is available through the sandbox's policy (GitHub
+  release downloads for the SDK, west manifest fetches); the state
+  dirs make both one-time costs.
 
 ## Project goal
 
