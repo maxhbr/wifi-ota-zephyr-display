@@ -269,6 +269,88 @@ reboots from the workqueue. The board's SMP replies use
 *indefinite-length* CBOR maps (`0xbf ... 0xff`), which the
 hand-rolled decoder handles alongside definite-length forms.
 
+### Milestone 5 status: the revert test PASSED — a broken OTA
+   image auto-reverted with zero human interaction (verified live,
+   2025-12-25)
+
+The final link in the chain: a *deliberately broken* v0.3.0 was
+pushed over the air, marked pending-test, and reset into. It
+failed before WiFi association, never self-confirmed, and MCUboot
+rolled the board back to v0.2.0 on its own. Nobody touched the
+board; nobody attached a cable; the bench tool alone drove the
+whole experiment.
+
+**The fault mechanism, and why.** The broken v0.3.0 was a
+throwaway (never committed): after registering the mgmt callbacks
+but *before* `wifi_connect()`, it logged a marker and warm-reset:
+
+```c
+LOG_ERR("BROKEN v0.3.0: reverting on next boot (unconfirmed)");
+sys_reboot(SYS_REBOOT_WARM);
+```
+
+`k_panic()` was considered and rejected as the sole fault:
+Zephyr's default fatal-error policy (`k_sys_fatal_error_handler`
+returns, `CONFIG_MULTITHREADING=y`) merely *aborts the faulting
+thread* — the main thread dies, the kernel keeps scheduling, and
+the board sits unconfirmed-but-alive instead of rebooting. There
+is no `CONFIG_RESET_ON_FATAL_ERROR` in this build to turn a panic
+into a reset, and a hung board would have needed a human
+power-cycle — not a fully remote test. `sys_reboot(SYS_REBOOT_WARM)`
+is the honest equivalent: the image still fails before WiFi
+association (so it never reaches the milestone-4 self-confirm in
+`ipv4_event_handler` — the self-test is WiFi+DHCP), and the reset
+itself is exactly MCUboot's revert trigger: swap-type TEST
+semantics mean *any* reset of an unconfirmed image reverts on the
+next boot. The warm reboot plays the doc's "watchdog/reset" role.
+
+The throwaway differed from the committed v0.2.0 only in:
+`CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="0.3.0"` (prj.conf),
+`APP_VERSION "v0.3.0-broken-mcuboot-ota"`, the `#include
+<zephyr/sys/reboot.h>`, and the two fault lines above — dropped
+with `git checkout` immediately after the PASS, and the tree
+rebuilt back to v0.2.0 (`scripts/build.sh`; imgtool rule back to
+`--version 0.2.0`).
+
+The run (all against 192.168.1.76, SMP/UDP 1337):
+
+    state   # before: slot 0 v0.2.0 [active|confirmed]
+            #        slot 1: v0.1.0 (leftover from milestone 4)
+    upload build/app/zephyr/zephyr.signed.bin   # 138124 B, 135 chunks, 0 drops
+    state   # slot 1: v0.3.0 (upload overwrote the old v0.1.0)
+    test    f1fed9aa…7767e23aa   # slot 1 v0.3.0 [pending]
+    reset   # reply {}, board goes away
+    state   # poll every 3 s — answered on the FIRST poll (t+3 s)
+    echo    # SMP serving from v0.2.0 again
+
+Before/after (the oracle — console never needed):
+
+    before: slot 0 v0.2.0 [active|confirmed]; slot 1: v0.1.0
+    after upload: slot 0 v0.2.0 [active|confirmed];
+                  slot 1 v0.3.0 (no marks — fresh upload)
+    after test: slot 0 v0.2.0 [active|confirmed];
+                slot 1 v0.3.0 [pending]
+    after reset + 3 s: slot 0 v0.2.0 [active|confirmed];
+                       slot 1 v0.3.0 (no marks — pending consumed)
+    after +20 s more: unchanged, and `echo` answers
+
+Reading the after-state: the `[pending]` flag on slot 1 is
+gone (the swap consumed it), slot 0 is v0.2.0 again — MCUboot
+swapped v0.3.0 in, the broken image warm-reset unconfirmed,
+and the *next* boot reverted. `[active|confirmed]` on v0.2.0
+means the reverted image re-ran its self-test (WiFi+DHCP) and
+re-confirmed itself — so the chain is not just alive, it is
+*permanent again*, ready for the next OTA. Total board downtime
+observed: ≤ 3 s (one poll interval — swap, broken boot,
+revert, wifi-up, smp-up all inside it; `CONFIG_MCUMGR_GRP_OS_RESET_MS=250`
+plus MCUboot's two swap passes are that fast). Upload facts:
+138124-byte signed image, 1024-byte chunks, 10 ms pacing,
+135 datagrams, zero retries — same profile as milestone 4.
+
+That closes the milestone list: every step of the OTA chain —
+bootloader, swap, over-the-air push, self-confirm, and now
+auto-revert of a bad image — is proven on the real board.
+
 ## Repo bootstrap (mirror the zephyr-gps-tracker bench)
 
 Proven workflow to copy: west workspace at the repo root
