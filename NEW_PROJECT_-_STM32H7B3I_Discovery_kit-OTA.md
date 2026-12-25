@@ -183,6 +183,23 @@ but the driver indexes `socket_data[sock]` — an array sized
 socket alone indexes `socket_data[7]` — out of bounds. The driver
 has only ever been exercised with one TCP socket.
 
+Decision (2025-12): option 1 is taken. The zephyr tree is patched
+via `patches/0001-winc1500-fix-udp-recv-path.patch` (git
+format-patch style, ~64 added lines in
+`drivers/wifi/winc1500/wifi_winc1500.c`), applied to the checkout's
+working tree — never committed in the zephyr repo — by
+`scripts/apply-patches.sh`, which `scripts/build.sh` runs before
+every build (idempotent: `git apply --reverse --check` detects
+already-applied patches). The patch fixes exactly the three points
+above: `handle_socket_msg_recv()` copies the ASF's `strRemoteAddr`
+into the rx pkt (`net_pkt_set_family(AF_INET)` +
+`net_pkt_set_remote_address()`, building the `sockaddr_in`
+explicitly because the ASF never fills `sin_family`),
+`winc1500_recv()` arms the chip's `recvfrom()` for UDP sockets
+(TCP keeps `recv()`), and `socket_data[]` is sized
+`TCP_SOCK_MAX + UDP_SOCK_MAX` with a bounds check in
+`winc1500_get()`. Options kept for the record:
+
 Options (need a human decision — none are "just config"):
 1. Patch the zephyr tree (repo already carries one uncommitted
    zephyr-tree diagnostic patch as precedent): in

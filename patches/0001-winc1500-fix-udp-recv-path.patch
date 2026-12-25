@@ -1,0 +1,161 @@
+From 6166199a3b4c623601144eadf2aedef1099fd35f Mon Sep 17 00:00:00 2001
+From: sandbox-agent <agent@localhost>
+Date: Fri, 25 Dec 2026 23:03:28 +0100
+Subject: [PATCH] wifi: winc1500: fix the UDP receive path for offloaded
+ sockets
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The driver has never worked for UDP sockets: every datagram was
+delivered without a source address, and the first UDP socket alone
+already indexed past the end of socket_data[].
+
+Three fixes:
+
+- handle_socket_msg_recv(): the ASF firmware delivers the sender's
+  address in tstrSocketRecvMsg.strRemoteAddr (sin_port/sin_addr;
+  it never fills sin_family). Build a full sockaddr_in from it and
+  store it in the rx pkt with net_pkt_set_family(AF_INET) +
+  net_pkt_set_remote_address(), so zsock_recvfrom() over the
+  net_offload API can report the source address (the socket layer
+  copies pkt->remote) and a UDP peer such as smp_udp can sendto()
+  its reply there. Without family + remote, recvfrom() fails with
+  -ENOTSUP and every datagram is dropped.
+
+- winc1500_recv(): for datagram sockets arm the chip's recvfrom()
+  (winc1500_socket_recvfrom) instead of plain recv() — the socket
+  is bound but never connected, and only the recvfrom reply carries
+  the remote address. TCP keeps recv(): a connected stream socket
+  has a known peer and no per-datagram source to report.
+
+- socket_data[] sizing: ASF socket IDs are 0..TCP_SOCK_MAX-1 for
+  TCP and TCP_SOCK_MAX..TCP_SOCK_MAX+UDP_SOCK_MAX-1 for UDP
+  (u8SockID + TCP_SOCK_MAX), i.e. up to 10 — but the array was sized
+  WIFI_WINC1500_OFFLOAD_MAX_SOCKETS (default 2), so the first UDP
+  socket indexed out of bounds. Size it TCP_SOCK_MAX + UDP_SOCK_MAX
+  (mirrored from the vendor HAL's socket.h, which the driver cannot
+  include because it #defines __SOCKET_H__), and additionally reject
+  out-of-range IDs in winc1500_get().
+---
+ drivers/wifi/winc1500/wifi_winc1500.c | 69 +++++++++++++++++++++++++--
+ 1 file changed, 64 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/wifi/winc1500/wifi_winc1500.c b/drivers/wifi/winc1500/wifi_winc1500.c
+index b0788a04c5..70fb73b679 100644
+--- a/drivers/wifi/winc1500/wifi_winc1500.c
++++ b/drivers/wifi/winc1500/wifi_winc1500.c
+@@ -55,6 +55,8 @@ NMI_API sint16 winc1500_socket_sendto(SOCKET sock, void *pvSendBuffer,
+ 		      uint16 u16SendLength, uint16 flags,
+ 		      struct sockaddr *pstrDestAddr, uint8 u8AddrLen);
+ NMI_API sint8 winc1500_close(SOCKET sock);
++NMI_API sint16 winc1500_socket_recvfrom(SOCKET sock, void *pvRecvBuf,
++		    uint16 u16BufLen, uint32 u32Timeoutmsec);
+ 
+ enum socket_errors {
+ 	SOCK_ERR_NO_ERROR = 0,
+@@ -83,6 +85,17 @@ enum socket_messages {
+ 	SOCKET_MSG_RECVFROM,
+ };
+ 
++/* ASF socket IDs: 0..TCP_SOCK_MAX-1 for TCP sockets, and
++ * TCP_SOCK_MAX..TCP_SOCK_MAX+UDP_SOCK_MAX-1 for UDP sockets
++ * (u8SockID + TCP_SOCK_MAX). The driver cannot include
++ * socket/include/socket.h for these macros (it #defines __SOCKET_H__
++ * above to keep the ASF from redefining the BSD sockaddr types), so
++ * mirror the values from the vendor HAL's socket.h here.
++ */
++#define TCP_SOCK_MAX	7
++#define UDP_SOCK_MAX	4
++#define WINC1500_SOCK_MAX	(TCP_SOCK_MAX + UDP_SOCK_MAX)
++
+ typedef struct {
+ 	sint8	status;
+ } tstrSocketBindMsg;
+@@ -146,8 +159,10 @@ struct socket_data {
+ };
+ 
+ struct winc1500_data {
+-	struct socket_data socket_data[
+-		CONFIG_WIFI_WINC1500_OFFLOAD_MAX_SOCKETS];
++	/* Sized for the full ASF socket ID range (TCP 0..6, UDP 7..10),
++	 * independent of the user-set WIFI_WINC1500_OFFLOAD_MAX_SOCKETS.
++	 */
++	struct socket_data socket_data[WINC1500_SOCK_MAX];
+ 	struct net_if *iface;
+ 	unsigned char mac[6];
+ 	scan_result_cb_t scan_cb;
+@@ -313,6 +328,16 @@ static int winc1500_get(sa_family_t family,
+ 	}
+ 
+ 	(*context)->offload_context = (void *)(intptr_t)sock;
++
++	/* The ASF allocates UDP socket IDs from the upper end of its
++	 * ID range; reject anything the array cannot hold instead of
++	 * indexing out of bounds.
++	 */
++	if (sock >= (int)ARRAY_SIZE(w1500_data.socket_data)) {
++		LOG_ERR("socket id %d out of range", sock);
++		return -1;
++	}
++
+ 	sd = &w1500_data.socket_data[sock];
+ 
+ 	k_sem_init(&sd->wait_sem, 0, 1);
+@@ -571,9 +596,24 @@ static int winc1500_recv(struct net_context *context,
+ 		return -ENOMEM;
+ 	}
+ 
+-
+-	ret = winc1500_socket_recv(socket, w1500_data.socket_data[socket].pkt_buf->data,
+-		   CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE, timeout);
++	/* Plain recv() arms a receive whose reply carries no usable
++	 * source address for a bound-but-unconnected socket, so a UDP
++	 * peer could never be answered. For datagram sockets use the
++	 * chip's recvfrom() instead (same user buffer; the reply then
++	 * carries strRemoteAddr, which handle_socket_msg_recv() copies
++	 * into the rx pkt). TCP keeps recv(): a connected stream socket
++	 * has a known peer and no per-datagram source to report.
++	 */
++	if (net_context_get_proto(context) == IPPROTO_UDP) {
++		ret = winc1500_socket_recvfrom(socket,
++				       w1500_data.socket_data[socket].pkt_buf->data,
++				       CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE,
++				       timeout);
++	} else {
++		ret = winc1500_socket_recv(socket,
++				   w1500_data.socket_data[socket].pkt_buf->data,
++				   CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE, timeout);
++	}
+ 	if (ret) {
+ 		LOG_ERR("recv error %d %s!",
+ 			ret, socket_error_string(ret));
+@@ -808,6 +848,25 @@ static bool handle_socket_msg_recv(SOCKET sock,
+ 		net_buf_add(sd->pkt_buf, pstrRx->s16BufferSize);
+ 		net_pkt_cursor_init(sd->rx_pkt);
+ 
++		/* The ASF fills strRemoteAddr.sin_port/.sin_addr on every
++		 * receive (both recv and recvfrom) but never sin_family,
++		 * so build the full sockaddr_in explicitly and hand it to
++		 * the socket layer: recvfrom() then reports the source
++		 * address and a UDP peer (smp_udp) can sendto() its reply
++		 * there. Without family + remote, zsock_recvfrom() fails
++		 * with -ENOTSUP and drops the datagram.
++		 */
++		struct sockaddr_in remote = { 0 };
++
++		remote.sin_family = AF_INET;
++		remote.sin_port = pstrRx->strRemoteAddr.sin_port;
++		remote.sin_addr = pstrRx->strRemoteAddr.sin_addr;
++
++		net_pkt_set_family(sd->rx_pkt, AF_INET);
++		net_pkt_set_remote_address(sd->rx_pkt,
++				   (struct sockaddr *)&remote,
++				   sizeof(remote));
++
+ 		if (sd->recv_cb) {
+ 			sd->recv_cb(sd->context,
+ 				    sd->rx_pkt,
+-- 
+2.56.1
+

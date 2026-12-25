@@ -74,6 +74,13 @@ done
 # shellcheck disable=SC1091
 . scripts/zephyr-env.sh >/dev/null
 
+# carried zephyr-tree patches (repo AGENTS.md patch policy): apply
+# before ANY build — the pinned v4.3.0 tree needs them (currently
+# the winc1500 UDP recv fix, milestone 3). Idempotent: already-applied
+# patches are detected and skipped, so this is cheap on rebuilds.
+# shellcheck disable=SC1091
+./scripts/apply-patches.sh
+
 # A build dir configured elsewhere (typically on the host, whose
 # ZEPHYR_SDK_INSTALL_DIR is a home path that does not exist in the
 # sandbox) poisons every later build here with
