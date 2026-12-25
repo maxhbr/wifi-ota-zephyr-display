@@ -96,6 +96,20 @@ static sint8 flash_connect(void)
 		return M2M_SUCCESS;
 	}
 
+	/* Wake the chip first — the 214645 run failed with BUS_FAIL on
+	 * the very first register read after download mode: with a blank
+	 * flash the bootrom never boots the firmware, so the clock/power
+	 * domains the firmware normally leaves ON stay gated. Every ASF
+	 * flash/OTP flow (m2m_ota_*, spi_flash via hif_chip_wake) calls
+	 * chip_wake() first — it re-enables the wake clock, polls
+	 * CLOCKS_EN_REG until the domain is up, and ends with
+	 * nm_bus_reset() (the ASF's own workaround for "spi fail to read
+	 * clock regs after clockless-register access"). */
+	ret = chip_wake();
+	if (ret != M2M_SUCCESS) {
+		return ret;
+	}
+
 	ret = nm_read_reg_with_ret(WINC_FLASH_PINMUX_REG, &val);
 	if (ret != M2M_SUCCESS) {
 		return ret;
