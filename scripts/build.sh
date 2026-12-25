@@ -62,9 +62,11 @@ cd "$REPO_ROOT" || exit 1
 PROJECT=wifi-ota-zephyr-display
 
 PRISTINE=0
+UPDATER=0
 for arg in "$@"; do
 	case "$arg" in
 		--pristine) PRISTINE=1 ;;
+		--updater) UPDATER=1 ;;
 		*) echo "build: unknown argument: $arg" >&2; exit 2 ;;
 	esac
 done
@@ -90,8 +92,54 @@ if [[ -f build/CMakeCache.txt ]]; then
 fi
 
 EXTRA=()
+CMAKE_DARGS=()
 if [[ $PRISTINE -eq 1 ]]; then
 	EXTRA+=(-p always)
+fi
+
+# Updater mode: the one-shot WINC1500 firmware updater replaces the
+# WiFi app's main (burns 19.5.2 into the shield's SPI flash, see
+# app/src/winc1500_fw_updater.c). It flows through the same
+# sysbuild + signing + slot0 chain — only the app's Kconfig changes —
+# so after it runs, a normal build + flash restores the real app.
+# Mode switches force a pristine configure: the updater Kconfig also
+# changes which sources CMake compiles (main.c vs the updater), and a
+# half-updated build dir must never mix the two.
+if [[ $UPDATER -eq 1 ]]; then
+	FW_FILE="fw/winc1500/m2m_aio_3a0_1952.bin"
+	if [[ ! -f "$FW_FILE" ]]; then
+		echo "build: --updater needs $FW_FILE" >&2
+		echo "  fetch it once with: scripts/fetch-winc1500-fw.sh" >&2
+		exit 2
+	fi
+	# the app image picks the updater main up from the env var via
+	# app/sysbuild.cmake (set_config_bool on the image CONFIG property
+	# — the only channel that reliably beats the child's prj.conf,
+	# see app/sysbuild.cmake)
+	export WINC1500_FW_UPDATER=1
+	UPDATER_TAG=" (WINC1500 firmware updater)"
+else
+	unset WINC1500_FW_UPDATER || true
+fi
+
+# the WINC1500 shield overlay, both modes: the updater needs the same
+# DT (SPI + irq/reset/enable pins) as the app — that is the point of
+# updating over the target's own SPI link. Kept after west's `--`
+# separator (CMake args), which must be the LAST arguments west sees.
+CMAKE_DARGS+=(-DSHIELD=adafruit_winc1500)
+
+# mode switch detection: the previous build's .config records which
+# main the app image carries
+if [[ -f build/app/zephyr/.config ]]; then
+	if grep -q '^CONFIG_APP_WINC1500_FW_UPDATER=y' build/app/zephyr/.config \
+			&& [[ $UPDATER -eq 0 ]]; then
+		echo "==> build dir holds the firmware updater — pristine rebuild"
+		PRISTINE=1
+	elif ! grep -q '^CONFIG_APP_WINC1500_FW_UPDATOR=y' build/app/zephyr/.config \
+			&& [[ $UPDATER -eq 1 ]]; then
+		echo "==> build dir holds the normal app — pristine rebuild for the updater"
+		PRISTINE=1
+	fi
 fi
 
 if [[ ! -f keys/dev.pem ]]; then
@@ -119,9 +167,15 @@ else
 	exit 3
 fi
 
-echo "==> ${WEST[*]} build ${EXTRA[*]} --sysbuild -b stm32h7b3i_dk -s app -d build"
+echo "==> ${WEST[*]} build ${EXTRA[*]} --sysbuild -b stm32h7b3i_dk -s app -d build -- ${CMAKE_DARGS[*]}${UPDATER_TAG-}"
 "${WEST[@]}" build "${EXTRA[@]}" --sysbuild -b stm32h7b3i_dk -s app -d build \
-	-- -DSHIELD=adafruit_winc1500
-echo "==> built: build/mcuboot/zephyr/zephyr.elf (bootloader)"
-echo "    build/app/zephyr/zephyr.signed.hex (app, signed)"
-echo "    flash from the host with: scripts/flash.sh"
+	-- "${CMAKE_DARGS[@]}"
+if [[ $UPDATER -eq 1 ]]; then
+	echo "==> built: build/mcuboot/zephyr/zephyr.elf (bootloader)"
+	echo "    build/app/zephyr/zephyr.signed.hex (WINC1500 firmware updater, signed)"
+	echo "    flash it once, then rebuild + reflash the normal app"
+else
+	echo "==> built: build/mcuboot/zephyr/zephyr.elf (bootloader)"
+	echo "    build/app/zephyr/zephyr.signed.hex (app, signed)"
+	echo "    flash from the host with: scripts/flash.sh"
+fi

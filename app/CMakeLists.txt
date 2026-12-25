@@ -32,7 +32,34 @@ endif()
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(wifi-ota-zephyr-display, C)
 
-target_sources(app PRIVATE src/main.c)
+# One-shot WINC1500 firmware updater mode (CONFIG_APP_WINC1500_FW_UPDATER):
+# swap main.c for the updater and embed the firmware image as a hex
+# list. file2hex (generate_inc_file_for_target) emits a bare
+# comma-separated hex list into the generated include, so the source
+# wraps it in an array initializer.
+if(CONFIG_APP_WINC1500_FW_UPDATER)
+	target_sources(app PRIVATE src/winc1500_fw_updater.c)
+	# the updater calls the ASF HAL directly (download mode + spi
+	# flash): the HAL include root reaches the zephyr target via the
+	# module include path, but the app target needs it explicitly.
+	# Relative to this file: repo root → modules/hal/atmel/…/winc1500
+	set(WINC1500_HAL_DIR "${CMAKE_CURRENT_LIST_DIR}/../modules/hal/atmel/asf/common/components/wifi/winc1500")
+	target_include_directories(app PRIVATE "${WINC1500_HAL_DIR}")
+
+	set(winc_fw_file "${CMAKE_CURRENT_LIST_DIR}/../fw/winc1500/m2m_aio_3a0_1952.bin")
+	if(NOT EXISTS "${winc_fw_file}")
+		message(FATAL_ERROR
+			"WINC1500 firmware image missing: ${winc_fw_file}\n"
+			"Fetch it once with: scripts/fetch-winc1500-fw.sh")
+	endif()
+	set(gen_dir ${ZEPHYR_BINARY_DIR}/include/generated)
+	generate_inc_file_for_target(app
+		"${winc_fw_file}"
+		"${gen_dir}/winc1500_fw_image.inc"
+		)
+else()
+	target_sources(app PRIVATE src/main.c)
+endif()
 
 # --- Wi-Fi credentials from .env (never committed, never typed twice) ---
 # .env (git-ignored) holds WIFI_SSID= and WIFI_PSK=; the build bakes

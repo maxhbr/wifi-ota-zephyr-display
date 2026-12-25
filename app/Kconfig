@@ -1,0 +1,20 @@
+# App-local Kconfig.
+
+# One-shot WINC1500 firmware updater mode (see
+# src/winc1500_fw_updater.c for the full story). When set, main.c is
+# replaced by winc1500_fw_updater.c: the app burns the 19.5.2
+# all-in-one image into the WINC1500's SPI flash over the target's
+# own SPI link, then verifies and re-probes. Refuse-by-design if the
+# firmware is already current.
+#
+# Build with scripts/build.sh --updater; the image file must exist
+# (scripts/fetch-winc1500-fw.sh downloads it, sha256-pinned).
+config APP_WINC1500_FW_UPDATER
+	bool "One-shot WINC1500 firmware updater (replaces the app main)"
+	help
+	  Burns firmware 19.5.2 into the WINC1500 shield's SPI flash,
+	  replacing the normal WiFi app for one flash cycle. Intended for
+	  un-bricking factory-fresh Adafruit WINC1500 shields whose
+	  firmware is older than the ASF 19.5.2 host driver.
+
+source "Kconfig.zephyr"

@@ -34,6 +34,18 @@
 
 set(signing_key_script "${APP_DIR}/sysbuild/signing-key.cmake")
 
+# One-shot WINC1500 firmware updater mode: WINC1500_FW_UPDATER=1 on
+# the environment (set by scripts/build.sh --updater) flips the app
+# image's Kconfig to CONFIG_APP_WINC1500_FW_UPDATER — main.c is
+# replaced by the updater that burns 19.5.2 into the shield's SPI
+# flash. Injected as a Kconfig fragment through the image's CONFIG
+# property (the same channel the stock glue uses), so it reaches the
+# child's .config.sysbuild and beats prj.conf like every sysbuild
+# setting must (see the signing key saga above).
+if(DEFINED ENV{WINC1500_FW_UPDATER} AND NOT "$ENV{WINC1500_FW_UPDATER}" STREQUAL "")
+  set_config_bool(${DEFAULT_IMAGE} CONFIG_APP_WINC1500_FW_UPDATER y)
+endif()
+
 get_property(conf_scripts TARGET ${DEFAULT_IMAGE} PROPERTY IMAGE_CONF_SCRIPT)
 if(NOT signing_key_script IN_LIST conf_scripts)
   set_property(TARGET ${DEFAULT_IMAGE} APPEND PROPERTY IMAGE_CONF_SCRIPT ${signing_key_script})

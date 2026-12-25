@@ -1,6 +1,10 @@
 .env
 __*
 
+# vendor firmware binaries fetched by scripts (sha256-pinned there,
+# never committed — 400 KB of binary)
+fw/
+
 # generated from .env at configure time (never edit, never commit)
 app/src/wifi_credentials.h
 

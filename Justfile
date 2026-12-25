@@ -31,6 +31,30 @@ build *args:
 pristine:
     ./scripts/log-run.sh just-pristine ./scripts/build.sh --pristine
 
+# Fetch the WINC1500 firmware image (one-time; 400 KB, sha256-pinned).
+# Needed only for `just updater-build` — the factory firmware on the
+# Adafruit shield is older than the driver, see
+# app/src/winc1500_fw_updater.c.
+winc-fw:
+    ./scripts/fetch-winc1500-fw.sh
+
+# Build the one-shot WINC1500 firmware updater (the app main is
+# replaced by a burner that flashes 19.5.2 into the shield's own SPI
+# flash over the STM32's SPI link — no host bridge needed). Requires
+# `just winc-fw` first (or run via updater-flash-console-60s, which
+# depends on both). After it ran once, a normal `just flash` rebuilds
+# and reflashes the real WiFi app.
+updater-build:
+    ./scripts/log-run.sh just-updater-build ./scripts/build.sh --updater
+
+# Host-side: build + flash the updater, then capture 60 s of console —
+# the full bench loop for the one-shot burn (phases, progress and the
+# verify + re-probe verdict all print on the console).
+updater-flash-console-60s *args: sdk winc-fw
+    ./scripts/build.sh --updater
+    ./scripts/flash.sh
+    ./scripts/log-run.sh just-updater-flash-console-60s ./scripts/attach.sh 60 {{ args }}
+
 # Flash the STM32H7B3I-DK from the host (openocd over the onboard
 # STLINK-V3E probe — mainline OpenOCD has H7 support, no proprietary
 # tools and no CMSIS pack fetching needed). Ensures the SDK is patched
