@@ -11,6 +11,9 @@
 #   scripts/attach.sh 10               # 10 s
 #   scripts/attach.sh 10 /dev/ttyACM1  # 10 s on another device
 #
+# Old buffered output is flushed before tio starts, so the console
+# begins at "now" instead of replaying what the board printed before.
+#
 # Detaching early is still ctrl-t q. The timer sends the wrapper a
 # SIGTERM, which is forwarded to tio — it restores the terminal state
 # cleanly.
@@ -62,6 +65,20 @@ if [[ ! -e "$DEV" ]]; then
 	echo "  (enumerated devices: $(ls /dev/ttyACM* 2>/dev/null | tr '\n' ' ' || echo none))" >&2
 	exit 4
 fi
+
+# Flush stale RX first: the kernel tty input queue keeps everything the
+# board printed while nobody was reading (pre-flash boot logs and the
+# like) and tio would replay it on attach. One TCIFLUSH drops it, so
+# the console starts at "now".
+python3 - "$DEV" <<'PYEOF'
+import os, sys, termios
+
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+try:
+    termios.tcflush(fd, termios.TCIFLUSH)
+finally:
+    os.close(fd)
+PYEOF
 
 echo "==> tio $DEV (115200 8N1) for ${DUR}s (quit early: ctrl-t q)"
 # not under -e: the timer expiry (rc 124) is the success path here, and
