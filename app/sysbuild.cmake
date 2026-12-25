@@ -44,13 +44,19 @@ set(signing_key_script "${APP_DIR}/sysbuild/signing-key.cmake")
 # setting must (see the signing key saga above).
 if(DEFINED ENV{WINC1500_FW_UPDATER} AND NOT "$ENV{WINC1500_FW_UPDATER}" STREQUAL "")
   set_config_bool(${DEFAULT_IMAGE} CONFIG_APP_WINC1500_FW_UPDATER y)
-  # The updater streams ~1000 SPI transactions (erase/write/verify of
-  # 413 KB). The verbose-startup debug logs (SPI/WIFI at DBG, added to
-  # hunt the blank-console bug) cost ~125 ms of 115200-baud console
-  # PER TRANSACTION and would stretch the burn from ~1 min to over an
-  # hour. The updater's own phase/progress prints are the signal;
-  # silence the driver firehose for this mode only (merges after
-  # prj.conf, same as the updater symbol itself).
+  # The updater streams thousands of SPI transactions (erase/write/
+  # verify of 413 KB). prj.conf's verbose-startup block sets
+  # CONFIG_LOG_DEFAULT_LEVEL=4 (DBG) — and spi_ll_stm32 registers its
+  # log module WITHOUT an explicit level, so it logs at the DEFAULT
+  # level, not at CONFIG_SPI_LOG_LEVEL: silencing SPI_LOG_LEVEL_OFF
+  # alone did nothing (the 20261225-204918 run still printed ~29
+  # debug lines per SPI transaction, ~125 ms of 115200-baud console
+  # each, stretching the burn from ~1 min to hours). The updater's
+  # own phase/progress prints are the signal; everything else goes
+  # quiet for this mode only. (LOG_DEFAULT_LEVEL is a choice-backed
+  # int: setting the int re-points the choice — do NOT also assign
+  # the _OFF member, Kconfig rejects undefined-symbol assignments.)
+  set_config_int(${DEFAULT_IMAGE} CONFIG_LOG_DEFAULT_LEVEL 0)
   set_config_bool(${DEFAULT_IMAGE} CONFIG_SPI_LOG_LEVEL_OFF y)
   set_config_bool(${DEFAULT_IMAGE} CONFIG_WIFI_LOG_LEVEL_OFF y)
 endif()
