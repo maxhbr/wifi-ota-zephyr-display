@@ -113,7 +113,11 @@ static int wifi_connect(void)
 	LOG_INF("wifi: connecting to \"%s\"", WIFI_SSID);
 	ret = net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &params, sizeof(params));
 	if (ret) {
-		LOG_WRN("wifi: connect request failed (%d), iface not ready yet", ret);
+		/* a rejected request (e.g. the driver's first hif_chip_wake
+		 * hitting the chip's known SPI flakiness) never generates a
+		 * connect-result event — without this, the state machine
+		 * would wedge in CONNECTING forever with nothing in flight */
+		LOG_WRN("wifi: connect request failed (%d)", ret);
 	}
 
 	return ret;
@@ -159,8 +163,10 @@ static void log_heartbeat(uint32_t uptime_s)
 		/* not up (yet): try (again) — the shield may have just
 		 * booted its firmware, or the AP may have been absent */
 		LOG_INF("heartbeat: %u s (%s) wifi: DOWN", uptime_s, APP_VERSION);
-		wifi_connect();
-		state = APP_WIFI_CONNECTING;
+		if (wifi_connect() == 0) {
+			state = APP_WIFI_CONNECTING;
+		}
+		/* a rejected request stays DOWN — retried next heartbeat */
 		break;
 	}
 	}
@@ -184,8 +190,12 @@ int main(void)
 	net_mgmt_add_event_callback(&ipv4_cb);
 
 	LOG_INF("startup: callbacks registered, connecting wifi");
-	wifi_connect();
-	state = APP_WIFI_CONNECTING;
+	if (wifi_connect() != 0) {
+		/* request rejected — stay DOWN so the heartbeat loop retries */
+		LOG_WRN("startup: connect request rejected, will retry");
+	} else {
+		state = APP_WIFI_CONNECTING;
+	}
 	LOG_INF("startup: wifi connect requested, entering heartbeat loop");
 
 	uint32_t uptime_s = 0;
