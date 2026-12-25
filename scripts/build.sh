@@ -17,6 +17,11 @@
 # app to slot0, in dependency order (sysbuild wires that). The keys
 # come from scripts/gen-keys.sh (one-time).
 #
+# SHIELD=adafruit_winc1500: sysbuild propagates the shield to the app
+# image (the WINC1500 driver is devicetree-driven: spi2 + irq/reset/
+# enable on arduino D7/D5/D6); MCUboot has no network and does not see
+# the shield.
+#
 # Output: build/mcuboot/zephyr/zephyr.elf + build/wifi-ota-zephyr-display/
 # zephyr/zephyr.signed.hex (flash from the host with scripts/flash.sh —
 # the sandbox cannot see the board).
@@ -115,7 +120,8 @@ else
 fi
 
 echo "==> ${WEST[*]} build ${EXTRA[*]} --sysbuild -b stm32h7b3i_dk -s app -d build"
-"${WEST[@]}" build "${EXTRA[@]}" --sysbuild -b stm32h7b3i_dk -s app -d build
+"${WEST[@]}" build "${EXTRA[@]}" --sysbuild -b stm32h7b3i_dk -s app -d build \
+	-- -DSHIELD=adafruit_winc1500
 echo "==> built: build/mcuboot/zephyr/zephyr.elf (bootloader)"
 echo "    build/app/zephyr/zephyr.signed.hex (app, signed)"
 echo "    flash from the host with: scripts/flash.sh"

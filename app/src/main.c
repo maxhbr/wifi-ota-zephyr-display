@@ -1,4 +1,4 @@
-/* wifi-ota-zephyr-display — empty Zephyr app skeleton.
+/* wifi-ota-zephyr-display — MCUboot-chained app with WiFi status.
  *
  * Goal of the project (see NEW_PROJECT_-_STM32H7B3I_Discovery_kit-OTA.md):
  * the full OTA chain on the STM32H7B3I Discovery Kit — MCUboot in
@@ -6,27 +6,186 @@
  * WiFi (Adafruit WINC1500 shield on the Arduino header), MCUboot
  * swap, and a revert test.
  *
- * This skeleton boots, logs a versioned heartbeat, and sleeps. The
- * version string is what the OTA chain will bump (build v2, upload to
- * slot1, swap, verify the heartbeat shows v2) — see the bootstrap
- * file's milestones.
+ * Milestone 2: bring the shield up, associate with the AP from .env
+ * (baked in at build time as wifi_credentials.h), get a DHCP lease,
+ * and show the link state in the heartbeat. The heartbeat is the
+ * regression oracle for the whole OTA chain: the version string is
+ * what milestone 4 bumps, and the WiFi state is what mcumgr-over-UDP
+ * (milestone 3) rides on.
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/net/wifi_mgmt.h>
+#include <zephyr/net/dhcpv4.h>
+#include <zephyr/net/net_ip.h>
+
+#include "wifi_credentials.h"
 
 LOG_MODULE_REGISTER(main);
 
 #define APP_VERSION "v0.1.0-mcuboot-slot0"
 
+enum wifi_state {
+	APP_WIFI_DOWN,
+	APP_WIFI_CONNECTING,
+	APP_WIFI_ASSOCIATED,	/* L2 link up, waiting for DHCP */
+	APP_WIFI_IPV4,	/* DHCP lease acquired */
+};
+
+static enum wifi_state state = APP_WIFI_DOWN;
+static struct net_mgmt_event_callback wifi_cb;
+static struct net_mgmt_event_callback ipv4_cb;
+
+static void wifi_event_handler(struct net_mgmt_event_callback *cb,
+				uint64_t mgmt_event, struct net_if *iface)
+{
+	switch (mgmt_event) {
+	case NET_EVENT_WIFI_CONNECT_RESULT: {
+		const struct wifi_status *status =
+			(const struct wifi_status *)cb->info;
+
+		if (status->status) {
+			LOG_ERR("wifi: connect failed (%d), will retry",
+				status->status);
+			state = APP_WIFI_DOWN;
+		} else {
+			LOG_INF("wifi: associated with %s", WIFI_SSID);
+			state = APP_WIFI_ASSOCIATED;
+		}
+		break;
+	}
+	case NET_EVENT_WIFI_DISCONNECT_RESULT: {
+		const struct wifi_status *status =
+			(const struct wifi_status *)cb->info;
+
+		LOG_WRN("wifi: disconnected (%d), will retry",
+			status ? status->status : 0);
+		state = APP_WIFI_DOWN;
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static void ipv4_event_handler(struct net_mgmt_event_callback *cb,
+			       uint64_t mgmt_event, struct net_if *iface)
+{
+	if (mgmt_event == NET_EVENT_IPV4_ADDR_ADD) {
+		struct net_if_ipv4 *ipv4 = iface->config.ip.ipv4;
+
+		if (ipv4 == NULL) {
+			return;
+		}
+		for (int i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
+			char buf[NET_IPV4_ADDR_LEN];
+
+			if (!ipv4->unicast[i].ipv4.is_used ||
+			    ipv4->unicast[i].ipv4.address.family != AF_INET) {
+				continue;
+			}
+			net_addr_ntop(AF_INET,
+				      &ipv4->unicast[i].ipv4.address.in_addr,
+				      buf, sizeof(buf));
+			LOG_INF("wifi: DHCP lease %s", buf);
+		}
+		state = APP_WIFI_IPV4;
+	}
+}
+
+static int wifi_connect(void)
+{
+	struct net_if *iface = net_if_get_default();
+	static struct wifi_connect_req_params params = {
+		.ssid = (const uint8_t *)WIFI_SSID,
+		.psk = (const uint8_t *)WIFI_PSK,
+		.security = WIFI_SECURITY_TYPE_PSK,
+		/* channel 0 = all; band/bssid unset — let the scan decide */
+	};
+	int ret;
+
+	params.ssid_length = strlen(WIFI_SSID);
+	params.psk_length = strlen(WIFI_PSK);
+
+	LOG_INF("wifi: connecting to \"%s\"", WIFI_SSID);
+	ret = net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &params, sizeof(params));
+	if (ret) {
+		LOG_WRN("wifi: connect request failed (%d), iface not ready yet", ret);
+	}
+
+	return ret;
+}
+
+/* One heartbeat line with the current link state — the at-a-glance
+ * regression oracle: version + wifi in one line. Note: the WINC1500
+ * driver implements no .iface_status mgmt op (only scan/connect/
+ * disconnect/ap_*), so there is no runtime RSSI/channel query; the
+ * state machine below tracks association from the mgmt events and
+ * the address from DHCP. */
+static void log_heartbeat(uint32_t uptime_s)
+{
+	struct net_if *iface = net_if_get_default();
+
+	switch (state) {
+	case APP_WIFI_IPV4: {
+		char ip[NET_IPV4_ADDR_LEN] = { 0 };
+		struct net_if_ipv4 *ipv4 = iface->config.ip.ipv4;
+
+		for (int i = 0; ipv4 != NULL && i < NET_IF_MAX_IPV4_ADDR; i++) {
+			if (ipv4->unicast[i].ipv4.is_used &&
+			    ipv4->unicast[i].ipv4.address.family == AF_INET) {
+				net_addr_ntop(AF_INET,
+					      &ipv4->unicast[i].ipv4.address.in_addr,
+					      ip, sizeof(ip));
+				break;
+			}
+		}
+		LOG_INF("heartbeat: %u s (%s) wifi: UP \"%s\" ip %s",
+			uptime_s, APP_VERSION, WIFI_SSID, ip);
+		break;
+	}
+	case APP_WIFI_ASSOCIATED:
+		LOG_INF("heartbeat: %u s (%s) wifi: associated, waiting for DHCP",
+			uptime_s, APP_VERSION);
+		break;
+	case APP_WIFI_CONNECTING:
+		LOG_INF("heartbeat: %u s (%s) wifi: connecting...",
+			uptime_s, APP_VERSION);
+		break;
+	case APP_WIFI_DOWN: {
+		/* not up (yet): try (again) — the shield may have just
+		 * booted its firmware, or the AP may have been absent */
+		LOG_INF("heartbeat: %u s (%s) wifi: DOWN", uptime_s, APP_VERSION);
+		wifi_connect();
+		state = APP_WIFI_CONNECTING;
+		break;
+	}
+	}
+}
+
 int main(void)
 {
 	LOG_INF("wifi-ota-zephyr-display boot (%s)", APP_VERSION);
+
+	net_mgmt_init_event_callback(&wifi_cb, wifi_event_handler,
+				     NET_EVENT_WIFI_CONNECT_RESULT |
+				     NET_EVENT_WIFI_DISCONNECT_RESULT);
+	net_mgmt_add_event_callback(&wifi_cb);
+
+	net_mgmt_init_event_callback(&ipv4_cb, ipv4_event_handler,
+				     NET_EVENT_IPV4_ADDR_ADD);
+	net_mgmt_add_event_callback(&ipv4_cb);
+
+	wifi_connect();
+	state = APP_WIFI_CONNECTING;
 
 	uint32_t uptime_s = 0;
 	while (1) {
 		k_sleep(K_SECONDS(5));
 		uptime_s += 5;
-		LOG_INF("heartbeat: %u s (%s)", uptime_s, APP_VERSION);
+		log_heartbeat(uptime_s);
 	}
 }

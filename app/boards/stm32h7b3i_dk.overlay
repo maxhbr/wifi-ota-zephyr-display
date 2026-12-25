@@ -7,8 +7,17 @@
 
 #include "../dtsi/ota-layout.dtsi"
 
+/* Hardware RNG: the IP stack needs entropy (DHCPv4 transaction ids,
+ * initial sequence numbers) and the board dts ships the rng node
+ * disabled — enable it instead of the test random generator, this
+ * is real hardware. */
+&rng {
+	status = "okay";
+};
+
 / {
 	chosen {
 		zephyr,code-partition = &slot0_partition;
+		zephyr,entropy = &rng;
 	};
 };

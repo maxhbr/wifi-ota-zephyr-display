@@ -127,6 +127,14 @@ on the console so `mcumgr` can target it.)
    partition overlay — this is the only genuinely new plumbing.
 2. **WiFi up**: `adafruit_winc1500` shield + `wifi connect`,
    DHCP lease, print the IP. (Radio bring-up, not OTA logic.)
+   Implemented: shield enabled via `-DSHIELD=adafruit_winc1500`
+   (spi2, irq/reset/enable on arduino D7/D5/D6), credentials from
+   `.env` baked in at configure time (`app/src/wifi_credentials.h`,
+   git-ignored), EU regulatory region, entropy from the H7 TRNG
+   (the board dts ships the rng node disabled — enabled in the app
+   overlay). The heartbeat shows the state machine:
+   DOWN → CONNECTING → ASSOCIATED → UP+IP. The WINC1500 driver has
+   no `.iface_status` mgmt op, so there is no runtime RSSI query.
 3. **mcumgr over UDP**: `mcumgr echo`/`image list` reach the board.
 4. **First OTA round-trip**: build v2 (bump a version string),
    sign, upload to slot1, confirm, reset, verify the heartbeat
