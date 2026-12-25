@@ -90,33 +90,44 @@ static sint8 flash_connect(void)
 {
 	uint32 val = 0;
 	sint8 ret;
+	uint32 chipid = nmi_get_chipid();
 
-	if (REV(nmi_get_chipid()) < REV_3A0) {
+	LOG_INF("connect: chip id 0x%08lx", (unsigned long)chipid);
+	if (REV(chipid) < REV_3A0) {
 		/* pre-3A0 silicon: no pinmux dance needed */
 		return M2M_SUCCESS;
 	}
 
-	/* Wake the chip first — the 214645 run failed with BUS_FAIL on
-	 * the very first register read after download mode: with a blank
-	 * flash the bootrom never boots the firmware, so the clock/power
-	 * domains the firmware normally leaves ON stay gated. Every ASF
-	 * flash/OTP flow (m2m_ota_*, spi_flash via hif_chip_wake) calls
-	 * chip_wake() first — it re-enables the wake clock, polls
+	/* Wake the chip first: it re-enables the wake clock, polls
 	 * CLOCKS_EN_REG until the domain is up, and ends with
-	 * nm_bus_reset() (the ASF's own workaround for "spi fail to read
-	 * clock regs after clockless-register access"). */
+	 * nm_bus_reset() (the ASF's own documented workaround for SPI
+	 * failures on clock-register reads after clockless access). */
 	ret = chip_wake();
+	LOG_INF("connect: chip_wake ret %d", ret);
 	if (ret != M2M_SUCCESS) {
 		return ret;
 	}
 
 	ret = nm_read_reg_with_ret(WINC_FLASH_PINMUX_REG, &val);
+	LOG_INF("connect: pinmux read ret %d val 0x%08lx", ret,
+		(unsigned long)val);
 	if (ret != M2M_SUCCESS) {
 		return ret;
 	}
 	val &= ~WINC_FLASH_PINMUX_MASK;
 	val |= WINC_FLASH_PINMUX_ON;
 	nm_write_reg(WINC_FLASH_PINMUX_REG, val);
+
+	/* read back — on this flaky bus a silently-dropped write looks
+	 * exactly like a disconnected flash (the RDID-0xffffffff class
+	 * of failure); make it visible instead. */
+	{
+		uint32 rb = 0;
+
+		nm_read_reg_with_ret(WINC_FLASH_PINMUX_REG, &rb);
+		LOG_INF("connect: pinmux readback 0x%08lx (want 0x%08lx)",
+			(unsigned long)rb, (unsigned long)val);
+	}
 
 	/* release from deep power-down: 0xab (RES) via the same SPI-flash
 	 * command path the HAL uses (leaves low-power mode) */
@@ -131,6 +142,8 @@ static sint8 flash_connect(void)
 		do {
 			dummy = nm_read_reg(0x10218 /* SPI_FLASH_TR_DONE */);
 		} while (dummy != 1);
+		LOG_INF("connect: flash released from power-down (tr_done %lu)",
+			(unsigned long)dummy);
 	}
 
 	return M2M_SUCCESS;
@@ -224,6 +237,7 @@ int main(void)
 
 	const uint32_t image_len = (uint32_t)winc1500_fw_len;
 	const uint32_t erase_len = ROUND_UP(image_len, FLASH_SECTOR_SZ);
+	sint8 ret;
 
 	/* --- phase 1: download mode ------------------------------------
 	 * nm_bsp_reset() (reset/enable GPIOs) runs inside
@@ -231,13 +245,23 @@ int main(void)
 	 * nm_bus_init(), then the CPU is halted with the flash bus
 	 * attached. */
 	LOG_INF("phase 1: entering download mode");
-	sint8 ret = m2m_wifi_download_mode();
-	if (ret != M2M_SUCCESS) {
-		LOG_ERR("download mode failed (%d) — aborting", ret);
-		goto fail;
+	for (uint32_t attempt = 1;; attempt++) {
+		ret = m2m_wifi_download_mode();
+		LOG_INF("download mode ret %d (attempt %lu)", ret,
+			(unsigned long)attempt);
+		if (ret == M2M_SUCCESS) {
+			LOG_INF("download mode ok, chip id 0x%08lx",
+				(unsigned long)nmi_get_chipid());
+			break;
+		}
+		if (attempt >= 3) {
+			LOG_ERR("download mode failed (%d) after 3 attempts", ret);
+			goto fail;
+		}
+		LOG_WRN("full chip reset, retrying");
+		nm_bsp_reset();
+		nm_bsp_sleep(100);
 	}
-	LOG_INF("download mode ok, chip id 0x%08lx",
-		(unsigned long)nmi_get_chipid());
 
 	/* --- phase 1b: connect the flash, then verify it answers -------
 	 * The bootrom connects the flash only when it successfully loads
@@ -246,22 +270,36 @@ int main(void)
 	 * RDID then gates: with the flash disconnected, the erase's status
 	 * poll would spin forever on 0xff. spi_flash_get_size() returns
 	 * capacity in Mbit (this shield carries a 4 Mb = 512 KB part). */
-	ret = flash_connect();
-	if (ret != M2M_SUCCESS) {
-		LOG_ERR("flash connect failed (%d) — aborting", ret);
-		goto fail;
-	}
-	{
-		uint32_t flash_mb = spi_flash_get_size();
+	for (uint32_t attempt = 1;; attempt++) {
+		ret = flash_connect();
+		if (ret == M2M_SUCCESS) {
+			uint32_t flash_mb = spi_flash_get_size();
 
-		if (flash_mb == 0 || flash_mb * 128UL * 1024UL < erase_len) {
+			if (flash_mb != 0 && flash_mb * 128UL * 1024UL >= erase_len) {
+				LOG_INF("spi flash ok: %lu Mb", (unsigned long)flash_mb);
+				break;
+			}
 			LOG_ERR("spi flash probe failed (RDID: %lu Mb) — "
-				"flash not answering, aborting BEFORE any "
-				"erase (chip flash is untouched)",
-				(unsigned long)flash_mb);
+				"flash not answering", (unsigned long)flash_mb);
+		} else {
+			LOG_ERR("flash connect failed (%d)", ret);
+		}
+		if (attempt >= 3) {
+			LOG_ERR("UPDATE FAILED — flash never answered after "
+				"3 attempts; retry this updater before "
+				"anything else (chip flash is untouched)");
 			goto fail;
 		}
-		LOG_INF("spi flash ok: %lu Mb", (unsigned long)flash_mb);
+		LOG_WRN("full chip reset, retrying download mode");
+		nm_bsp_reset();
+		nm_bsp_sleep(100);
+		/* the reset released the CPU halt; download mode must be
+		 * re-entered before the flash can be touched again */
+		ret = m2m_wifi_download_mode();
+		LOG_INF("download mode ret %d (re-entry)", ret);
+		if (ret != M2M_SUCCESS) {
+			goto fail;
+		}
 	}
 
 	/* --- phase 2: erase the region the image covers ---------------- */
