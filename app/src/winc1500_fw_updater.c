@@ -149,15 +149,35 @@ static sint8 flash_connect(void)
 	return M2M_SUCCESS;
 }
 
-/* Bounded wait for the WINC bootrom to finish its flash load and
- * hand off to the firmware (BOOTROM_REG reaches M2M_FINISH_BOOT_ROM
- * when the bootrom is done; the state register then reflects the
- * running firmware). Runs entirely over SPI register reads, no HIF.
- * Returns 0 when the firmware signalled it is up, -1 on timeout. */
+/* Bounded wait for the WINC to boot after the post-burn reset.
+ * Mirrors the ASF's nm_drv_init() normal-boot flow exactly — reset →
+ * nm_spi_init() (the chip comes up with the SPI protocol at power-on
+ * defaults; the host must re-negotiate CRC/packet size after every
+ * reset — omitting this is why every read failed in the 220534 run)
+ * → efuse wait → FINISH_BOOT_ROM poll → the HOST HANDSHAKE the
+ * bootrom blocks on (state reg = driver version, chip_apply_conf,
+ * BOOTROM_REG = M2M_START_FIRMWARE — without it the firmware never
+ * leaves the bootrom) → M2M_FINISH_INIT_STATE poll. All loops are
+ * bounded, unlike the ASF's TIMEOUT 0xffffffff waits.
+ * Returns 0 when the firmware is running, -1 on timeout. */
 static int wait_for_firmware_up(void)
 {
 	uint32_t reg = 0;
 	uint32_t elapsed_ms = 0;
+	const uint32_t budget_ms = BOOT_CHECK_TIMEOUT_S * 1000;
+	const uint32_t ver = M2M_MAKE_VERSION_INFO(
+		M2M_RELEASE_VERSION_MAJOR_NO, M2M_RELEASE_VERSION_MINOR_NO,
+		M2M_RELEASE_VERSION_PATCH_NO, M2M_RELEASE_VERSION_MAJOR_NO,
+		M2M_RELEASE_VERSION_MINOR_NO, M2M_RELEASE_VERSION_PATCH_NO);
+
+#define STEP_BUDGET_CHECK() do { \
+		if (elapsed_ms > budget_ms) { \
+			return -1; \
+		} \
+	} while (0)
+
+	/* re-negotiate the SPI protocol: the reset restored chip defaults */
+	nm_spi_init();
 
 	/* wait for efuse loading done (bootrom prerequisite) */
 	do {
@@ -167,23 +187,44 @@ static int wait_for_firmware_up(void)
 		}
 		k_sleep(K_MSEC(10));
 		elapsed_ms += 10;
-		if (elapsed_ms > BOOT_CHECK_TIMEOUT_S * 1000) {
-			return -1;
-		}
+		STEP_BUDGET_CHECK();
 	} while (true);
 
-	/* wait for the bootrom to finish (firmware started) */
+	/* wait for the bootrom to finish loading the fresh image */
 	do {
 		reg = nm_read_reg(BOOTROM_REG);
 		if (reg == M2M_FINISH_BOOT_ROM) {
+			break;
+		}
+		k_sleep(K_MSEC(10));
+		elapsed_ms += 10;
+		STEP_BUDGET_CHECK();
+	} while (true);
+
+	/* host handshake — the bootrom now waits for the host to release
+	 * the firmware (same writes wait_for_bootrom() does in normal
+	 * mode; M2M_START_FIRMWARE starts the loaded image) */
+	nm_write_reg(NMI_STATE_REG, ver);
+	if (REV(nmi_get_chipid()) >= REV_3A0) {
+		chip_apply_conf(rHAVE_USE_PMU_BIT);
+	} else {
+		chip_apply_conf(0);
+	}
+	nm_write_reg(BOOTROM_REG, M2M_START_FIRMWARE);
+
+	/* wait for the firmware to signal it is up */
+	do {
+		reg = nm_read_reg(NMI_STATE_REG);
+		if (reg == M2M_FINISH_INIT_STATE) {
+			nm_write_reg(NMI_STATE_REG, 0);
 			return 0;
 		}
 		k_sleep(K_MSEC(10));
 		elapsed_ms += 10;
-		if (elapsed_ms > BOOT_CHECK_TIMEOUT_S * 1000) {
-			return -1;
-		}
+		STEP_BUDGET_CHECK();
 	} while (true);
+
+#undef STEP_BUDGET_CHECK
 }
 
 /* Read the running firmware's version struct through the GP-register
@@ -371,8 +412,10 @@ int main(void)
 
 	if (wait_for_firmware_up() != 0) {
 		LOG_ERR("chip did not come up within %d s after the update — "
-			"flash verify passed, so retry this updater before "
-			"anything else", BOOT_CHECK_TIMEOUT_S);
+			"flash image verified OK; it may still boot fine "
+			"on its own. Reflash the normal app and check the "
+			"wifi bring-up; if that fails, retry this updater",
+			BOOT_CHECK_TIMEOUT_S);
 		goto fail;
 	}
 	report_fw_version("phase 5");
