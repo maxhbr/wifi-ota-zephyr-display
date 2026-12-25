@@ -31,6 +31,28 @@ board's `support/openocd.cfg`. Then hand the hardware step to the
 human ("run `just flash-console-60s` on the host and report what the
 console shows") instead of claiming success or retrying.
 
+## Bench logs: `__logs/` and the Justfile
+
+The recipes that produce evidence (build, flash, the flash-console-*
+and attach-* loops) do not run their script directly: the Justfile
+wraps it in `scripts/log-run.sh <name> <cmd...>`, which tees the
+command's full stdout/stderr live to the terminal **and** into
+`__logs/<timestamp>-<name>.log` (one file per run, name = recipe, e.g.
+`just-flash-console-60s`). Each log ends with `-- rc=N` + `-- END --`:
+an END-terminated log means the run *finished* (failed runs get it
+too — the rc line carries success); a log without it was cut short
+(kill -9, power loss).
+
+Two consequences for the agent:
+
+- Logs are how you read what the board printed: the human runs
+  `just flash-console-60s` on the host, and the openocd/console
+  output lands in `__logs/` — which the agent *can* read. Ask for the
+  log instead of asking the human to copy-paste consoles.
+- Logs are uncommitted by design (`.gitignore` `__*`): they are
+durable on the host's checkout but never enter git. When reporting
+  results, reference the log file; don't commit it.
+
 ## Persistence context (mysbx)
 
 - **The sandbox home is a tmpfs** that dies with the run. Only
