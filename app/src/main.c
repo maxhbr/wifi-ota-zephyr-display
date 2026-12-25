@@ -168,7 +168,11 @@ static void log_heartbeat(uint32_t uptime_s)
 
 int main(void)
 {
-	LOG_INF("wifi-ota-zephyr-display boot (%s)", APP_VERSION);
+	/* Verbose, immediate-mode startup steps — see prj.conf: every step
+	 * prints when it happens, so a hang points at the step that hung
+	 * instead of a blank console. */
+	LOG_INF("startup: wifi-ota-zephyr-display boot (%s)", APP_VERSION);
+	LOG_INF("startup: main entered, registering mgmt callbacks");
 
 	net_mgmt_init_event_callback(&wifi_cb, wifi_event_handler,
 				     NET_EVENT_WIFI_CONNECT_RESULT |
@@ -179,8 +183,10 @@ int main(void)
 				     NET_EVENT_IPV4_ADDR_ADD);
 	net_mgmt_add_event_callback(&ipv4_cb);
 
+	LOG_INF("startup: callbacks registered, connecting wifi");
 	wifi_connect();
 	state = APP_WIFI_CONNECTING;
+	LOG_INF("startup: wifi connect requested, entering heartbeat loop");
 
 	uint32_t uptime_s = 0;
 	while (1) {

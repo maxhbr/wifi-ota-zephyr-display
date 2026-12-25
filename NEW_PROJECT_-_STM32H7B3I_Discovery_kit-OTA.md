@@ -187,6 +187,27 @@ fetching needed (unlike the MCXN pyocd route).
   "Primary image: magic=bad" (bootable but can skew swap/revert).
   `just erase` (openocd `stm32h7x mass_erase 0`) once before the
   first MCUboot flash fixes it.
+- **Shield CS polarity**: the upstream adafruit_winc1500 shield
+  overlay declares `cs-gpios = <... D10 0>` — GPIO_ACTIVE_HIGH,
+  inverted (CS idles low = chip selected; driven high = deselected
+  mid-transaction). Every SPI transaction hits the WINC as garbage,
+  and `wait_for_bootrom()` polls an efuse-done register in an
+  UNBOUNDED while(1) — the app hangs in winc1500_init()
+  (POST_KERNEL, before the boot banner) and the console stays
+  blank. Fixup overlay: `app/boards/shield-winc1500-fixup.overlay`
+  (ACTIVE_LOW | PULL_UP, like every other arduino SPI shield and
+  Zephyr's own reel_board WINC1500 wiring), applied via
+  EXTRA_DTC_OVERLAY_FILE from app/CMakeLists.txt.
+- **Silent early hangs**: with deferred logging, anything that hangs
+  before `boot_banner()` (all PRE/POST_KERNEL device init) loses the
+  whole buffer — a blank console. Bring-up uses
+  CONFIG_LOG_MODE_IMMEDIATE + driver LOG_LEVEL_DBG so a hang leaves
+  the last step on the console (prj.conf "verbose startup" block).
+- **Sysbuild pristine gotcha**: on a pristine configure, SHIELD is
+  not yet in the child's CMake cache before find_package(Zephyr)
+  (the boilerplate materializes it from the sysbuild cache) — code
+  that must run before the boilerplate reads it from SYSBUILD_CACHE
+  (see app/CMakeLists.txt).
 - **Solder bridges**: ST DKs route some Arduino header pins through
   SB bridges (the board dts comments mention SB3–SB5 for CAN). If
   SPI2 or D10–D13 is dead on the shield, check the SBs in the DK

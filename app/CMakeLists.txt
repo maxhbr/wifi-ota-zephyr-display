@@ -2,6 +2,33 @@
 
 cmake_minimum_required(VERSION 3.20.0)
 
+# Shield fixup: the adafruit_winc1500 shield overlay declares its SPI
+# chip select active-HIGH (bare flag 0) — inverted; the app then hangs
+# in winc1500_init() before the boot banner (see the overlay's comment).
+# Must be set BEFORE find_package(Zephyr): the devicetree is processed
+# during the boilerplate. On a pristine configure SHIELD is not yet in
+# the child's CMake cache at this point (the boilerplate materializes
+# it from the sysbuild cache), so read it from SYSBUILD_CACHE directly
+# when needed.
+if(NOT DEFINED SHIELD AND DEFINED SYSBUILD_CACHE AND EXISTS "${SYSBUILD_CACHE}")
+	file(STRINGS "${SYSBUILD_CACHE}" _sb_cache_strings ENCODING UTF-8)
+	foreach(_str IN LISTS _sb_cache_strings)
+		if(_str MATCHES "^SHIELD:STRING=(.*)$")
+			set(SHIELD "${CMAKE_MATCH_1}")
+		endif()
+	endforeach()
+endif()
+
+if(SHIELD)
+	string(REPLACE " " ";" _shield_list "${SHIELD}")
+	list(FIND _shield_list adafruit_winc1500 winc_idx)
+	if(NOT winc_idx EQUAL -1)
+		set(EXTRA_DTC_OVERLAY_FILE
+		    "${CMAKE_CURRENT_LIST_DIR}/boards/shield-winc1500-fixup.overlay"
+		    CACHE STRING "" FORCE)
+	endif()
+endif()
+
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(wifi-ota-zephyr-display, C)
 

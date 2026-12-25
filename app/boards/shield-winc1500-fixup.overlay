@@ -1,0 +1,28 @@
+/*
+ * Shield fixup overlay for the Adafruit WINC1500 shield on the
+ * STM32H7B3I-DK arduino header — applied AFTER the shield overlay
+ * (EXTRA_DTC_OVERLAY_FILE from app/CMakeLists.txt) so these values
+ * win.
+ *
+ * The upstream shield overlay declares the chip select as
+ *   cs-gpios = <&arduino_header ARDUINO_HEADER_R3_D10 0>;
+ * i.e. GPIO_ACTIVE_HIGH: CS idles LOW (chip selected) and is driven
+ * HIGH to select — inverted. The chip sees every SPI transfer as
+ * chip-selected garbage and the WINC HAL's bootrom handshake
+ * (wait_for_bootrom() polls an efuse-done register in an unbounded
+ * while(1)) never completes: the app hangs in winc1500_init()
+ * (POST_KERNEL, before the boot banner prints — a silent blank
+ * console, deferred logs lost).
+ *
+ * Every other SPI-chip-on-arduino shield gets this right (e.g.
+ * atmel_rf2xx: GPIO_PULL_UP | GPIO_ACTIVE_LOW), and Zephyr's own
+ * known-good WINC1500 devicetree (samples/net/wifi/shell reel_board
+ * overlay) uses GPIO_ACTIVE_LOW. The Adafruit hardware is a plain
+ * SPI CS on D10 — active low. Fix the flags here rather than patching
+ * the tree.
+ */
+
+&arduino_spi {
+	cs-gpios = <&arduino_header ARDUINO_HEADER_R3_D10
+		    (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+};
