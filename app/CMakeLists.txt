@@ -39,12 +39,45 @@ project(wifi-ota-zephyr-display, C)
 # wraps it in an array initializer.
 if(CONFIG_APP_WINC1500_FW_UPDATER)
 	target_sources(app PRIVATE src/winc1500_fw_updater.c)
-	# the updater calls the ASF HAL directly (download mode + spi
-	# flash): the HAL include root reaches the zephyr target via the
-	# module include path, but the app target needs it explicitly.
-	# Relative to this file: repo root → modules/hal/atmel/…/winc1500
+	# Own BSP/bus shim: with CONFIG_WIFI_WINC1500=n the driver shims
+	# are not compiled (their auto-init hangs forever on a blank WINC
+	# flash — the state this updater must recover), so the updater
+	# provides nm_bsp_*/nm_bus_* itself.
+	target_sources(app PRIVATE src/winc1500_fw_updater_bsp.c)
+	# CONF_WINC_USE_SPI / NM_EDGE_INTERRUPT used to reach the ASF
+	# sources through the driver's config header chain
+	# (nm_bsp_internal.h → … → wifi_winc1500_config.h), which is
+	# gated on CONFIG_WIFI_WINC1500 — gone in this mode. The HAL
+	# include root moves to the app target with them.
 	set(WINC1500_HAL_DIR "${CMAKE_CURRENT_LIST_DIR}/../modules/hal/atmel/asf/common/components/wifi/winc1500")
 	target_include_directories(app PRIVATE "${WINC1500_HAL_DIR}")
+	# CONF_WINC_USE_SPI / NM_EDGE_INTERRUPT must reach the ASF
+	# sources, which compile inside the zephyr target (the atmel
+	# module's CMakeLists adds them under CONFIG_ATMEL_WINC1500).
+	# zephyr_compile_definitions() puts them on zephyr_interface — the
+	# interface EVERY zephyr library links, which is exactly the
+	# scope they had before via the driver's config-header chain
+	# (nm_bsp_internal.h → … → wifi_winc1500_config.h, gated on
+	# CONFIG_WIFI_WINC1500 and therefore gone in this mode).
+	zephyr_compile_definitions(CONF_WINC_USE_SPI=1 NM_EDGE_INTERRUPT=1)
+	# The ASF include chain needs MORE than the two defines: with the
+	# driver Kconfig off, autoconf.h no longer defines CONFIG_WIFI_WINC1500
+	# as a MACRO, so nm_bsp_internal.h's chain
+	# (→ wifi_winc1500_nm_bsp_internal.h → wifi_winc1500_config.h) stops
+	# resolving — nmspi.c then misses <stdint.h> and the whole CONF_WINC
+	# block. Only zephyr/drivers/wifi/winc1500 sources read that macro,
+	# and they are NOT compiled (Kconfig decides that, not the macro),
+	# so defining it here for compilation only reproduces the exact
+	# driver-mode header world with zero driver code.
+	zephyr_compile_definitions(CONFIG_WIFI_WINC1500=1)
+	# ...and the shim headers that chain includes live in the zephyr
+	# driver directory (headers only — the driver .c files stay
+	# uncompiled, Kconfig is off): add it to the include path so the
+	# ASF sources resolve the same world as in driver mode.
+	zephyr_include_directories_ifdef(CONFIG_APP_WINC1500_FW_UPDATER
+		${ZEPHYR_BASE}/drivers/wifi/winc1500)
+	target_compile_definitions(app PRIVATE CONF_WINC_USE_SPI=1 NM_EDGE_INTERRUPT=1 CONFIG_WIFI_WINC1500=1)
+	target_include_directories(app PRIVATE ${ZEPHYR_BASE}/drivers/wifi/winc1500)
 
 	set(winc_fw_file "${CMAKE_CURRENT_LIST_DIR}/../fw/winc1500/m2m_aio_3a0_1952.bin")
 	if(NOT EXISTS "${winc_fw_file}")

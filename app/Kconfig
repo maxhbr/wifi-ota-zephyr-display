@@ -11,6 +11,20 @@
 # (scripts/fetch-winc1500-fw.sh downloads it, sha256-pinned).
 config APP_WINC1500_FW_UPDATER
 	bool "One-shot WINC1500 firmware updater (replaces the app main)"
+	depends on DT_HAS_ATMEL_WINC1500_ENABLED
+	# The ASF HAL (download mode + spi_flash) normally comes with the
+	# net driver (WIFI_WINC1500 selects it) — but the updater must run
+	# WITHOUT the driver: its POST_KERNEL auto-init hangs forever on a
+	# blank WINC flash (wait_for_bootrom, TIMEOUT 0xffffffff), which is
+	# exactly the state this updater exists to recover. So the updater
+	# selects the HAL directly and carries its own BSP/bus shim
+	# (app/src/winc1500_fw_updater_bsp.c); CONF_WINC_USE_SPI reaches the
+	# HAL via compile definitions instead of the driver's config
+	# header chain (app/CMakeLists.txt).
+	select ATMEL_WINC1500
+	# the driver used to select these; the updater's own BSP shim needs
+	# the SPI controller driver for the spi_dt_spec binding
+	select SPI
 	help
 	  Burns firmware 19.5.2 into the WINC1500 shield's SPI flash,
 	  replacing the normal WiFi app for one flash cycle. Intended for

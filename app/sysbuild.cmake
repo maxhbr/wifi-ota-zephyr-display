@@ -59,6 +59,15 @@ if(DEFINED ENV{WINC1500_FW_UPDATER} AND NOT "$ENV{WINC1500_FW_UPDATER}" STREQUAL
   set_config_int(${DEFAULT_IMAGE} CONFIG_LOG_DEFAULT_LEVEL 0)
   set_config_bool(${DEFAULT_IMAGE} CONFIG_SPI_LOG_LEVEL_OFF y)
   set_config_bool(${DEFAULT_IMAGE} CONFIG_WIFI_LOG_LEVEL_OFF y)
+  # No net driver in updater mode: its POST_KERNEL auto-init
+  # (winc1500_init → m2m_wifi_init → wait_for_bootrom) hangs FOREVER
+  # on a blank WINC flash (TIMEOUT 0xffffffff there) — exactly the
+  # state this updater must recover (the 20261225-205812 run hung
+  # there, before the boot banner, after the previous run's erase
+  # was interrupted mid-way). The updater brings its own BSP shim
+  # and selects the ASF HAL directly.
+  set_config_bool(${DEFAULT_IMAGE} CONFIG_WIFI_WINC1500 n)
+  set_config_bool(${DEFAULT_IMAGE} CONFIG_NETWORKING n)
 endif()
 
 get_property(conf_scripts TARGET ${DEFAULT_IMAGE} PROPERTY IMAGE_CONF_SCRIPT)

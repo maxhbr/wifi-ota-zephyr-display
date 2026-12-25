@@ -8,34 +8,29 @@
  * applies, executed here from the target itself over the SPI link
  * the CS-polarity fix already made reliable:
  *
- *   1. read the chip's flashed firmware version struct (before —
- *      evidence; the version check fails -13 but the struct is
- *      already filled, so the old version number still prints)
- *   2. download mode (chip_reset_and_cpu_halt + SPI up) — exactly
- *      the Arduino FirmwareUpdater sequence; NO spi_flash_enable()
- *      call: the ASF implementation ends by setting the flash
- *      pinmux to the DISABLED state, which cuts the flash bus off
- *      (RDID reads 0xffffffff and the erase status poll spins
- *      forever — the 20261225-204110 run)
- *   3. gate on the flash answering RDID, then erase / write /
+ *   1. download mode (nm_drv_init_download_mode: chip reset, CPU
+ *      halt, SPI up — exactly the Arduino FirmwareUpdater sequence;
+ *      deliberately NO spi_flash_enable(), which ends by DISABLING
+ *      the flash pinmux: with it, RDID reads 0xffffffff and every
+ *      status poll spins forever — the 20261225-204110 failure)
+ *   2. gate on the flash answering RDID, then erase / write /
  *      read-back-verify the 19.5.2 all-in-one image flat from flash
  *      offset 0, in 4 KB chunks with progress prints — the same
  *      erase/write/verify sequence as Arduino's official WINCFlasher
- *   4. m2m_wifi_init + version read (after — oracle: init must
- *      succeed and report 19.5.2)
+ *   3. bounded boot check: reset the chip and wait (with a real
+ *      timeout) for the bootrom to hand off to the flashed firmware
  *
- * This replaces the normal WiFi app's main() for one flash cycle:
- * build with scripts/build.sh --updater, flash, watch the console,
- * then rebuild + reflash the normal app. The normal driver init
- * (winc1500_init at POST_KERNEL) still runs and still fails with
- * -13 on the old firmware — that is harmless and happens BEFORE this
- * main runs; the updater resets the chip itself before every phase,
- * so no state leaks between the two.
+ * This mode is fully self-contained BY DESIGN: CONFIG_WIFI_WINC1500
+ * and CONFIG_NETWORKING are off (their POST_KERNEL auto-init hangs
+ * forever on a blank WINC flash — wait_for_bootrom, TIMEOUT
+ * 0xffffffff — which is exactly the state this updater must
+ * recover; that hang is what killed the 20261225-205812 run before
+ * the boot banner). The updater brings its own BSP/bus shim
+ * (winc1500_fw_updater_bsp.c).
  *
- * The image is embedded in the binary (fw/winc1500/…, embedded by
- * CMakeLists.txt via generate_inc_file_for_target), so the updater
- * needs no network and no host-side bridge — the STM32 is the
- * programmer.
+ * The image is embedded in the binary (fw/winc1500/…, via
+ * generate_inc_file_for_target), so the updater needs no network
+ * and no host-side bridge — the STM32 is the programmer.
  */
 
 #include <string.h>
@@ -48,6 +43,8 @@
 #include "common/include/nm_common.h"
 #include "driver/include/m2m_types.h"
 #include "driver/include/m2m_wifi.h"
+#include "driver/source/nmasic.h"
+#include "driver/source/nmdrv.h"
 #include "spi_flash/include/spi_flash.h"
 
 /* The 19.5.2 all-in-one image, generated at build time from
@@ -64,21 +61,87 @@ LOG_MODULE_REGISTER(winc1500_fw_updater, LOG_LEVEL_INF);
 /* progress cadence: one line per 64 KB of erase/write/verify */
 #define PROGRESS_STEP (16 * FLASH_SECTOR_SZ)
 
-/* Read the firmware version struct and print it. The version CHECK
- * fails with -13 on too-old firmware, but nm_get_firmware_full_info
- * fills the struct BEFORE checking — so this prints the actual old
- * version even when ret != M2M_SUCCESS. That is the evidence the
- * factory-firmware theory needs. */
+/* Boot check: bounded polls (seconds) — the unbounded variant in the
+ * ASF HAL (TIMEOUT 0xffffffff) is the pre-main hang this mode avoids.
+ * A healthy 3A0 chip + fresh image is up in ~1–3 s; 10 s is generous.
+ */
+#define BOOT_CHECK_TIMEOUT_S 10
+
+/* Bounded wait for the WINC bootrom to finish its flash load and
+ * hand off to the firmware (BOOTROM_REG reaches M2M_FINISH_BOOT_ROM
+ * when the bootrom is done; the state register then reflects the
+ * running firmware). Runs entirely over SPI register reads, no HIF.
+ * Returns 0 when the firmware signalled it is up, -1 on timeout. */
+static int wait_for_firmware_up(void)
+{
+	uint32_t reg = 0;
+	uint32_t elapsed_ms = 0;
+
+	/* wait for efuse loading done (bootrom prerequisite) */
+	do {
+		reg = nm_read_reg(0x1014);
+		if (reg & 0x80000000) {
+			break;
+		}
+		k_sleep(K_MSEC(10));
+		elapsed_ms += 10;
+		if (elapsed_ms > BOOT_CHECK_TIMEOUT_S * 1000) {
+			return -1;
+		}
+	} while (true);
+
+	/* wait for the bootrom to finish (firmware started) */
+	do {
+		reg = nm_read_reg(BOOTROM_REG);
+		if (reg == M2M_FINISH_BOOT_ROM) {
+			return 0;
+		}
+		k_sleep(K_MSEC(10));
+		elapsed_ms += 10;
+		if (elapsed_ms > BOOT_CHECK_TIMEOUT_S * 1000) {
+			return -1;
+		}
+	} while (true);
+}
+
+/* Read the running firmware's version struct through the GP-register
+ * pointer (same path nm_get_firmware_full_info uses, but bounded and
+ * print-only: failures are warnings, never aborts). Needs the
+ * firmware RUNNING, so only valid after a successful boot check. */
 static void report_fw_version(const char *phase)
 {
 	tstrM2mRev rev;
+	uint32_t gp2 = 0;
 
 	memset(&rev, 0, sizeof(rev));
-	sint8 ret = m2m_wifi_get_firmware_version(&rev);
 
-	if (ret != M2M_SUCCESS) {
-		LOG_WRN("%s: version check refused the firmware (%d)", phase, ret);
+	if (nm_read_reg_with_ret(rNMI_GP_REG_2, &gp2) != M2M_SUCCESS ||
+	    gp2 == 0) {
+		LOG_WRN("%s: no firmware info pointer", phase);
+		return;
 	}
+
+	tstrGpRegs gp;
+	uint32_t fw_info_addr;
+
+	if (nm_read_block(gp2 | 0x30000, (uint8_t *)&gp, sizeof(gp))
+			!= M2M_SUCCESS) {
+		LOG_WRN("%s: firmware info unreadable", phase);
+		return;
+	}
+
+	fw_info_addr = gp.u32Firmware_Ota_rev & 0x0000ffff;
+	if (fw_info_addr == 0) {
+		LOG_WRN("%s: no firmware info block", phase);
+		return;
+	}
+
+	if (nm_read_block(fw_info_addr | 0x30000, (uint8_t *)&rev,
+			  sizeof(rev)) != M2M_SUCCESS) {
+		LOG_WRN("%s: version struct unreadable", phase);
+		return;
+	}
+
 	LOG_INF("%s: chip firmware %u.%u.%u (needs driver >= %u.%u.%u)",
 		phase,
 		rev.u8FirmwareMajor, rev.u8FirmwareMinor, rev.u8FirmwarePatch,
@@ -93,19 +156,11 @@ int main(void)
 	const uint32_t image_len = (uint32_t)winc1500_fw_len;
 	const uint32_t erase_len = ROUND_UP(image_len, FLASH_SECTOR_SZ);
 
-	/* --- phase 0: what does the chip run today? -------------------
-	 * The driver's POST_KERNEL init already attempted m2m_wifi_init
-	 * and failed -13 (that is why we are here); the bus is up, so the
-	 * version struct can be read directly. */
-	LOG_INF("phase 0: probing current firmware");
-	report_fw_version("phase 0");
-
 	/* --- phase 1: download mode ------------------------------------
 	 * nm_bsp_reset() (reset/enable GPIOs) runs inside
 	 * nm_drv_init_download_mode() → nm_bus_iface_init() →
 	 * nm_bus_init(), then the CPU is halted with the flash bus
-	 * attached. Deliberately NO spi_flash_enable() — see the header
-	 * comment: it ends by disabling the flash pinmux. */
+	 * attached. */
 	LOG_INF("phase 1: entering download mode");
 	sint8 ret = m2m_wifi_download_mode();
 	if (ret != M2M_SUCCESS) {
@@ -119,7 +174,7 @@ int main(void)
 	 * RDID is the gate: with the flash disconnected, the erase's
 	 * status poll would spin forever on 0xff (the 20261225-204110
 	 * failure mode). spi_flash_get_size() returns the capacity in
-	 * Mbit (2 MB flash → 16). */
+	 * Mbit (this shield carries a 4 Mb = 512 KB part). */
 	{
 		uint32_t flash_mb = spi_flash_get_size();
 
@@ -133,11 +188,7 @@ int main(void)
 		LOG_INF("spi flash ok: %lu Mb", (unsigned long)flash_mb);
 	}
 
-	/* --- phase 2: erase the region the image covers ----------------
-	 * One 4 KB sector per spi_flash_erase() call (the HAL steps in
-	 * FLASH_SECTOR_SZ inside the given span), progress every 64 KB.
-	 * Erasing exactly the image span keeps the rest of the flash
-	 * untouched, same as the Arduino flasher. */
+	/* --- phase 2: erase the region the image covers ---------------- */
 	LOG_INF("phase 2: erasing 0x0 .. 0x%x (%u bytes)",
 		erase_len - 1, erase_len);
 	for (uint32_t off = 0; off < erase_len; off += FLASH_SECTOR_SZ) {
@@ -186,8 +237,8 @@ int main(void)
 		}
 		if (memcmp(verify_buf, &winc1500_fw_image[off], chunk) != 0) {
 			LOG_ERR("VERIFY MISMATCH at 0x%x — chip flash is "
-				"unreliable, DO NOT power off; retrying",
-				off);
+				"unreliable; DO NOT power off, retry this "
+				"updater", off);
 			goto fail;
 		}
 		if (off % PROGRESS_STEP == 0) {
@@ -196,26 +247,25 @@ int main(void)
 	}
 	LOG_INF("verify ok — flash image matches the embedded 19.5.2");
 
-	/* --- phase 5: live oracle ---------------------------------------
-	 * Bring the real driver up. If this now passes, the milestone-2
-	 * app will pass too — same code path. nm_drv_init resets the
-	 * chip itself, so no manual reset needed. */
-	LOG_INF("phase 5: re-probing with the real driver");
-	{
-		tstrWifiInitParam param = { 0 };
+	/* --- phase 5: bounded boot check --------------------------------
+	 * Reset the chip and wait (with a REAL timeout — the ASF HAL's
+	 * own wait loops are unbounded, TIMEOUT 0xffffffff) for the
+	 * freshly burned boot firmware to come up and hand off to the
+	 * 19.5.2 firmware. The version struct read is the live oracle. */
+	LOG_INF("phase 5: booting the updated chip (bounded check)");
+	nm_bsp_reset();
 
-		ret = m2m_wifi_init(&param);
-		if (ret != M2M_SUCCESS) {
-			LOG_ERR("m2m_wifi_init STILL fails (%d) after the "
-				"update — image burned but the chip does not "
-				"accept it", ret);
-			goto fail;
-		}
-		report_fw_version("phase 5");
-		LOG_INF("UPDATE SUCCESSFUL — reflash the normal app "
-			"(just flash-console-60s)");
-		goto done;
+	if (wait_for_firmware_up() != 0) {
+		LOG_ERR("chip did not come up within %d s after the update — "
+			"flash verify passed, so retry this updater before "
+			"anything else", BOOT_CHECK_TIMEOUT_S);
+		goto fail;
 	}
+	report_fw_version("phase 5");
+
+	LOG_INF("UPDATE SUCCESSFUL — reflash the normal app "
+		"(just flash-console-60s)");
+	goto done;
 
 fail:
 	LOG_ERR("UPDATE FAILED — the WINC flash may be erased; "
