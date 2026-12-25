@@ -103,7 +103,10 @@ static int wifi_connect(void)
 		.ssid = (const uint8_t *)WIFI_SSID,
 		.psk = (const uint8_t *)WIFI_PSK,
 		.security = WIFI_SECURITY_TYPE_PSK,
-		/* channel 0 = all; band/bssid unset — let the scan decide */
+		/* 255 = WIFI_CHANNEL_ANY: scan all channels for the SSID.
+		 * (0 is NOT "any" — the ASF rejects it as CH INVALID.) */
+		.channel = WIFI_CHANNEL_ANY,
+		/* band/bssid unset — let the scan decide */
 	};
 	int ret;
 
