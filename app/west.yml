@@ -1,0 +1,17 @@
+# Pins the Zephyr version used for every build (the same Zephyr v4.3.0
+# tree as the sibling zephyr-gps-tracker bench — see the README for the
+# verified board/driver facts that depend on this pin).
+manifest:
+  defaults:
+    remote: zephyrproject-rtos
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      revision: v4.3.0
+      clone-depth: 1
+      import: true
+  self:
+    path: app

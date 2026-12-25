@@ -1,0 +1,77 @@
+# Entry points for the wifi-ota-zephyr-display bench. The scripts under
+# scripts/ own the logic; these recipes only dispatch to them (and to
+# the nix apps, which wrap the same scripts). Builds run sandbox-side,
+# flashing runs host-side — see README.md "Development environment".
+#
+# Interesting recipes (build, flash, the flash-console-* and attach-*
+# loops) log their full stdout/stderr to __logs/<timestamp>-<recipe>.log
+# via scripts/log-run.sh, so a bench run leaves a durable record of what
+# happened — including what openocd and the board printed. Every log ends
+# with a final "-- END --" line: a log without it was cut short (crash,
+# kill -9, power loss), one with it is complete.
+
+default:
+    @just --list
+
+# Bootstrap the Zephyr SDK (one-time, ~350 MB download)
+sdk:
+    ./scripts/fetch-zephyr-sdk.sh
+
+# Build the app (stm32h7b3i_dk) into build/zephyr/zephyr.elf
+build *args:
+    ./scripts/log-run.sh just-build ./scripts/build.sh {{ args }}
+
+# Force a clean configure
+pristine:
+    ./scripts/log-run.sh just-pristine ./scripts/build.sh --pristine
+
+# Flash the STM32H7B3I-DK from the host (openocd over the onboard
+# STLINK-V3E probe — mainline OpenOCD has H7 support, no proprietary
+# tools and no CMSIS pack fetching needed). Ensures the app is built
+# first — the dependency is incremental, so it costs ~nothing when
+# already done and only does work when necessary.
+flash *args: build
+    ./scripts/log-run.sh just-flash ./scripts/flash.sh {{ args }}
+
+# Host-side: flash (with the same build prerequisite), then
+# connect the serial console (tio, interactive — quit: ctrl-t q)
+flash-console: build
+    ./scripts/flash.sh --tio
+
+# Host-side: flash, then capture the console for a bounded time and
+# detach automatically — the full hands-free bench loop. Extra args
+# (device) forward to attach.sh.
+flash-console-60s *args: build
+    ./scripts/flash.sh
+    ./scripts/log-run.sh just-flash-console-60s ./scripts/attach.sh 60 {{ args }}
+
+flash-console-10s *args: build
+    ./scripts/flash.sh
+    ./scripts/log-run.sh just-flash-console-10s ./scripts/attach.sh 10 {{ args }}
+
+# Host-side: attach to the serial console for a bounded time, then
+# detach automatically. `attach-60s` is the default look (extra arg:
+# device), `attach-10s` the quick check — both forward any further
+# args (duration first, then device) to the script.
+attach-60s *args:
+    ./scripts/log-run.sh just-attach-60s ./scripts/attach.sh 60 {{ args }}
+
+attach-10s *args:
+    ./scripts/log-run.sh just-attach-10s ./scripts/attach.sh 10 {{ args }}
+
+# Fetch the Zephyr workspace (one-time; idempotent when already initialized)
+west-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -d .west ]; then
+        west init -l app
+    fi
+    west update
+
+# Print the shell environment west/cmake need (source: eval "$(just env)")
+env:
+    @echo 'source scripts/zephyr-env.sh'
+
+# Alias for `just build` used most often
+run *args: build
+    @echo "built; flash from the host with: just flash"

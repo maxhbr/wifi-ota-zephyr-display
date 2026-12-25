@@ -1,0 +1,21 @@
+# build outputs
+build/
+build-*/
+builds/
+
+# west workspace lives at repo root (git-ignored)
+/.west/
+/bootloader/
+/modules/
+/tools/
+/zephyr/
+
+# west init helper
+app/.tmp.west.yml
+
+__logs/
+__pycache__/
+
+# MCUboot signing keys — the private key never enters the repo;
+# only keys/dev.pub (the public half MCUboot embeds) is committed
+keys/*.pem
