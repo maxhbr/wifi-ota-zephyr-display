@@ -145,6 +145,62 @@ on the console so `mcumgr` can target it.)
    boot rolls back to v2 automatically. This is the payoff of the
    swap layout and the proof the chain is production-shaped.
 
+### Milestone 3 status: mcumgr-over-UDP is blocked by the WINC1500
+   driver, not by config (verified 2025-12, Zephyr v4.3.0 tree)
+
+The v4.3.0 symbols differ from the sketch above: the transport is
+`MCUMGR_TRANSPORT_UDP` (+`_IPV4`, port 1337 default, auto-start at
+boot on NET_EVENT_IF_UP — no app code needed), but the command
+groups are `MCUMGR_GRP_IMG`/`MCUMGR_GRP_OS` (the doc's
+`MCUMGR_CMD_IMG`/`MCUMGR_CMD_OS` do not exist in v4.3.0), and `MCUMGR`
+needs `CONFIG_ZCBOR=y` explicitly. That part is fine.
+
+The blocker is the driver's receive path. The transport's
+`smp_udp_receive_thread()` calls `zsock_recvfrom()` to get both the
+request and the sender's address (it must `sendto()` the reply
+there). Over the legacy net_offload API the socket layer fills the
+source address from `pkt->remote` (set by the driver) or from a
+connected context — `sock_get_offload_pkt_src_addr()` returns
+`-ENOTSUP` otherwise and the datagram is dropped
+(`subsys/net/lib/sockets/sockets_inet.c`). The winc1500 driver
+never sets `pkt->remote`/`pkt->family`: `handle_socket_msg_recv()`
+ignores the `strRemoteAddr` the ASF firmware delivers with every
+recv reply, and the driver uses plain `recv()` (not the chip's
+`recvfrom`), on a socket that is bound but never connected. The
+result, verified on native_sim with a mock net_offload driver that
+reproduces the winc1500 rx path exactly (rx pkt via
+`net_pkt_rx_alloc_on_iface()`, no family, no remote) and the real
+`smp_udp.c` bound to it: every datagram fails recvfrom with
+ENOTSUP (errno 95) and is dropped — `mcumgr echo` can never get a
+reply. Same behavior confirmed in the v3.0.0 socket layer, and the
+driver is unchanged through v4.4.0, after which upstream *removed*
+it (deprecated for lack of a maintainer).
+
+Second latent driver bug found on the way: for UDP sockets the ASF
+hands out socket IDs 7..10 (`u8SockID + TCP_SOCK_MAX`, TCP_SOCK_MAX=7),
+but the driver indexes `socket_data[sock]` — an array sized
+`WIFI_WINC1500_OFFLOAD_MAX_SOCKETS` (default 2). The first UDP
+socket alone indexes `socket_data[7]` — out of bounds. The driver
+has only ever been exercised with one TCP socket.
+
+Options (need a human decision — none are "just config"):
+1. Patch the zephyr tree (repo already carries one uncommitted
+   zephyr-tree diagnostic patch as precedent): in
+   `handle_socket_msg_recv()`, copy `pstrRx->strRemoteAddr` into
+   `pkt->remote` (+ family), call `winc1500_socket_recvfrom()`
+   instead of `recv()`, and size `socket_data[]` for the ASF IDs
+   (`TCP_SOCK_MAX + UDP_SOCK_MAX` or reject IDs past the array).
+   ~20 lines, but it is exactly the "do not rewrite the driver"
+   boundary; upstream removed the driver so there is nothing to
+   upstream to.
+2. Switch the shield for a socket-offload driver with a maintainer
+   (esp32/esp_at/nxp simplelink-class) and keep milestones 4-5.
+3. Re-evaluate the transport: MCUboot *serial* recovery over the
+   ST-LINK V3E VCP (`MCUMGR_TRANSPORT_UART`, already supported by
+   the board's `zephyr,uart-mcumgr` chosen node) works without the
+   WiFi socket path and unblocks the OTA chain — but it changes the
+   demo story (laptop cable instead of over-the-air).
+
 ## Repo bootstrap (mirror the zephyr-gps-tracker bench)
 
 Proven workflow to copy: west workspace at the repo root
