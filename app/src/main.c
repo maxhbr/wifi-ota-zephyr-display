@@ -27,7 +27,7 @@
 
 LOG_MODULE_REGISTER(main);
 
-#define APP_VERSION "v0.1.0-mcuboot-slot0"
+#define APP_VERSION "v0.2.0-mcuboot-ota"
 
 enum wifi_state {
 	APP_WIFI_DOWN,
