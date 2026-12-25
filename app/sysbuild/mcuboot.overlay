@@ -1,0 +1,9 @@
+/*
+ * Board overlay for the mcuboot image (sysbuild applies
+ * sysbuild/<image>.overlay to that image): the bootloader needs the
+ * same partition map — it lives in boot_partition and verifies/boots
+ * the slots. MCUboot's own app.overlay selects &boot_partition as its
+ * code-partition already.
+ */
+
+#include "../dtsi/ota-layout.dtsi"

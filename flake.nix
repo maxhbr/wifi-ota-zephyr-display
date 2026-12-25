@@ -43,7 +43,11 @@
 
       # Sandbox-side Zephyr build: west plus every python dependency the
       # Zephyr cmake package needs, so no PYTHONPATH pinning is required
-      # once this environment is in PATH.
+      # once this environment is in PATH. Also imgtool's deps — the
+      # pinned MCUboot's scripts/imgtool.py signs the app at build time
+      # (CONFIG_MCUBOOT_SIGNATURE_KEY_FILE) and generates the keys
+      # (scripts/gen-keys.sh); its version must match MCUboot's parser,
+      # so it is run from the tree, not from nixpkgs.
       pythonEnv =
         pkgs:
         pkgs.python3.withPackages (ps: [
@@ -56,6 +60,10 @@
           ps.psutil
           ps.dtschema
           ps.jsonschema
+          ps.cryptography
+          ps.intelhex
+          ps.cbor2
+          ps.click
         ]);
 
       zephyrTools =

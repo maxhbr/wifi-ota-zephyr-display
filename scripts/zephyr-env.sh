@@ -52,9 +52,15 @@ if [[ -f "$SDK_DIR/.glibc-pin" ]]; then
 fi
 
 if [[ -z "${PY_ENV_ON_PATH:-}" ]] && ! python3 -c 'import west' >/dev/null 2>&1; then
-	# -x dereferences through the symlink, which is what makes a GC'd
-	# target fall through to the rebuild
-	if [[ -x "$PY_ROOT/bin/python3" ]]; then
+	# The memo (out-link at $PY_ROOT) is validated by comparing it to
+	# what .#python-env builds NOW: a flake dependency change makes the
+	# old memo stale (the script would otherwise happily keep serving a
+	# python without e.g. imgtool's deps). GC'd targets dereference to
+	# nothing and fail the same check. This costs one `nix build` (cheap
+	# when the memo is current — everything substitutes from cache).
+	PY_ENV_NOW="$(nix build --no-link --print-out-paths .#python-env 2>/dev/null)" || PY_ENV_NOW=""
+	if [[ -n "$PY_ENV_NOW" && -x "$PY_ENV_NOW/bin/python3" ]] \
+			&& [[ "$(readlink -f "$PY_ROOT" 2>/dev/null)" == "$PY_ENV_NOW" ]]; then
 		PY_ENV="$PY_ROOT"
 	else
 		if PY_ENV="$(nix build --out-link "$PY_ROOT" --print-out-paths .#python-env 2>/dev/null)" \
@@ -67,6 +73,14 @@ if [[ -z "${PY_ENV_ON_PATH:-}" ]] && ! python3 -c 'import west' >/dev/null 2>&1;
 	fi
 	if [[ -n "$PY_ENV" ]]; then
 		export PATH="$PY_ENV/bin:$PATH"
+		# Also claim $VIRTUAL_ENV: Zephyr's cmake python lookup
+		# (find_program ... PATHS ENV VIRTUAL_ENV in cmake/modules/python.cmake)
+		# consults it BEFORE the PATH — and the sandbox profile's west wrapper
+		# PREPENDS its own python bins to PATH when it launches, so a bare PATH
+		# export loses there. This matters for sysbuild child images (mcuboot):
+		# the parent cmake gets -DWEST_PYTHON from west, but the children resolve
+		# python3 via PATH/VIRTUAL_ENV only.
+		export VIRTUAL_ENV="$PY_ENV"
 		PY_ENV_ON_PATH=1
 		echo "zephyr-env: pythonEnv=$PY_ENV"
 	fi

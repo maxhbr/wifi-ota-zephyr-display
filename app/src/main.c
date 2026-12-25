@@ -6,10 +6,10 @@
  * WiFi (Adafruit WINC1500 shield on the Arduino header), MCUboot
  * swap, and a revert test.
  *
- * This skeleton boots, logs a line, and sleeps: the first milestone
- * (boot through MCUboot, version heartbeat on the console) replaces
- * nothing here yet — the WiFi/mcumgr/OTA legs are added step by step
- * on top of it.
+ * This skeleton boots, logs a versioned heartbeat, and sleeps. The
+ * version string is what the OTA chain will bump (build v2, upload to
+ * slot1, swap, verify the heartbeat shows v2) — see the bootstrap
+ * file's milestones.
  */
 
 #include <zephyr/kernel.h>
@@ -17,7 +17,7 @@
 
 LOG_MODULE_REGISTER(main);
 
-#define APP_VERSION "v0.0.1"
+#define APP_VERSION "v0.1.0-mcuboot-slot0"
 
 int main(void)
 {

@@ -9,8 +9,17 @@
 # Discovery Kit (Cortex-M7 @ 280 MHz, 2 MB internal flash), stock
 # Zephyr v4.3.0 board definition, no HWMv2 qualifiers needed.
 #
-# Output: build/zephyr/zephyr.elf (flash from the host with
-# scripts/flash.sh — the sandbox cannot see the board).
+# Sysbuild (--sysbuild): the app is chain-loaded by MCUboot, so the
+# build produces TWO images — the bootloader (bootloader/mcuboot,
+# configured by app/sysbuild/mcuboot.conf) and the app (linked to
+# slot0, signed with imgtool via CONFIG_MCUBOOT_SIGNATURE_KEY_FILE).
+# west flash then flashes mcuboot to the boot partition and the signed
+# app to slot0, in dependency order (sysbuild wires that). The keys
+# come from scripts/gen-keys.sh (one-time).
+#
+# Output: build/mcuboot/zephyr/zephyr.elf + build/wifi-ota-zephyr-display/
+# zephyr/zephyr.signed.hex (flash from the host with scripts/flash.sh —
+# the sandbox cannot see the board).
 set -euo pipefail
 
 # --help only prints the doc block, so it is answered before the repo
@@ -45,6 +54,8 @@ if ! REPO_ROOT=$(repo_root); then
 fi
 cd "$REPO_ROOT" || exit 1
 
+PROJECT=wifi-ota-zephyr-display
+
 PRISTINE=0
 for arg in "$@"; do
 	case "$arg" in
@@ -78,6 +89,33 @@ if [[ $PRISTINE -eq 1 ]]; then
 	EXTRA+=(-p always)
 fi
 
-west build "${EXTRA[@]}" -b stm32h7b3i_dk -s app -d build
-echo "==> built: build/zephyr/zephyr.elf"
+if [[ ! -f keys/dev.pem ]]; then
+	echo "build: MCUboot signing key missing (keys/dev.pem)" >&2
+	echo "  generate it once with: scripts/gen-keys.sh" >&2
+	exit 2
+fi
+
+# west: run as a python module of the pythonEnv interpreter
+# ("$PY_ENV/bin/python3" -m west), NOT via any `west` binary found in
+# PATH. Every nix west launcher (the sandbox profile wrapper AND the
+# pythonEnv's own bin/west) PREPENDS its own python bins to PATH when
+# it runs — which makes sysbuild child images (mcuboot) resolve a bare
+# python3 without jsonschema/click and die in boards.cmake's
+# list_boards.py. The parent cmake is safe either way (west passes
+# -DWEST_PYTHON); the children resolve python3 via PATH only, so the
+# PATH must stay ours. Running the module directly launches no wrapper.
+WEST=(python3)
+if [[ -n "${PY_ENV:-}" && -x "$PY_ENV/bin/python3" ]]; then
+	WEST=("$PY_ENV/bin/python3" -m west)
+elif command -v west >/dev/null 2>&1; then
+	WEST=(west)
+else
+	echo "build: west not found" >&2
+	exit 3
+fi
+
+echo "==> ${WEST[*]} build ${EXTRA[*]} --sysbuild -b stm32h7b3i_dk -s app -d build"
+"${WEST[@]}" build "${EXTRA[@]}" --sysbuild -b stm32h7b3i_dk -s app -d build
+echo "==> built: build/mcuboot/zephyr/zephyr.elf (bootloader)"
+echo "    build/app/zephyr/zephyr.signed.hex (app, signed)"
 echo "    flash from the host with: scripts/flash.sh"

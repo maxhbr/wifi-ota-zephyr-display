@@ -17,7 +17,13 @@ default:
 sdk:
     ./scripts/fetch-zephyr-sdk.sh
 
-# Build the app (stm32h7b3i_dk) into build/zephyr/zephyr.elf
+# Generate the MCUboot signing keys (one-time; keys/dev.pem is
+# git-ignored, only the public half keys/dev.pub is committed)
+keys:
+    ./scripts/gen-keys.sh
+
+# Build the app (stm32h7b3i_dk) — sysbuild: mcuboot bootloader + the
+# signed app (slot0) in one build/
 build *args:
     ./scripts/log-run.sh just-build ./scripts/build.sh {{ args }}
 
@@ -77,3 +83,9 @@ env:
 # Alias for `just build` used most often
 run *args: build
     @echo "built; flash from the host with: just flash"
+
+# Dump the signed app image header/TLVs (version, signature) —
+# the quick check that the OTA payload is what we think it is
+imginfo:
+    ./scripts/zephyr-env.sh >/dev/null
+    python3 bootloader/mcuboot/scripts/imgtool.py dumpinfo build/app/zephyr/zephyr.signed.bin

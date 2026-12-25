@@ -1,0 +1,50 @@
+/*
+ * Internal-flash MCUboot OTA layout for the whole 2 MB flash — shared
+ * by every image in the chain (the app AND the mcuboot bootloader
+ * both need the partition map).
+ *
+ * Step-1 choice from NEW_PROJECT_-_STM32H7B3I_Discovery_kit-OTA.md:
+ * MCUboot + two swap slots in internal flash (swap-with-revert), NOT
+ * the upstream ext_flash_app MEMMAP variant (app XIP from OSPI NOR —
+ * no revert, and we don't need the space yet).
+ *
+ * H7B3 flash: 2 MB, single contiguous map, 8 KB erase sectors (see
+ * dts/arm/st/h7/stm32h7a3.dtsi: erase-block-size 8K, write-block-size
+ * 16 — 128-bit flash word). Every partition boundary below is a
+ * multiple of 8 KB. MCUboot's swap-move moves sectors between slots,
+ * so both slots must be sector-uniform — 952 KB = 119 × 8 KB holds.
+ *
+ *   0x08000000  mcuboot    128 KB  (16 × 8 KB)
+ *   0x08020000  slot0      952 KB  runs here   (119 × 8 KB)
+ *   0x0810E000  slot1      952 KB  OTA target  (119 × 8 KB)
+ *   0x081FE000  storage     8 KB   settings tail
+ *   total 2048 KB (exactly the 2 MB bank)
+ *
+ * flash0 is addressed without the bus offset inside the flash
+ * controller node (reg starts at 0x08000000, partitions are relative).
+ */
+
+&flash0 {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		boot_partition: partition@0 {
+			label = "mcuboot";
+			reg = <0x00000000 0x00020000>;
+		};
+		slot0_partition: partition@20000 {
+			label = "image-0";
+			reg = <0x00020000 0x000EE000>;
+		};
+		slot1_partition: partition@10E000 {
+			label = "image-1";
+			reg = <0x0010E000 0x000EE000>;
+		};
+		storage_partition: partition@1FE000 {
+			label = "storage";
+			reg = <0x001FE000 0x00002000>;
+		};
+	};
+};

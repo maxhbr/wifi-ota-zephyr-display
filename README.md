@@ -15,6 +15,30 @@ This is a spinoff of the sibling `zephyr-gps-tracker` bench with the
 same infrastructure (scripts, justfile, nix flake) but a totally
 different goal.
 
+## Current state — milestone 1 (boot through MCUboot)
+
+The build is a **sysbuild**: one `just build` produces the MCUboot
+bootloader (linked to the `mcuboot` partition) and the app (linked to
+slot0, signed with imgtool, RSA2048). One `just flash` programs both
+in dependency order. The internal-flash layout (2 MB, all boundaries
+8 KB-sector aligned):
+
+```
+0x08000000  mcuboot  128 KB   0x08020000  slot0  952 KB (runs here)
+0x0810E000  slot1    952 KB   0x081FE000  storage 8 KB
+```
+
+- `app/dtsi/ota-layout.dtsi` — the partition map, shared by both images
+- `app/sysbuild.conf` + `app/sysbuild/mcuboot.conf` — sysbuild/MCUboot config
+  (swap-using-move, RSA2048, serial recovery off in step 1)
+- `app/sysbuild.cmake` — wires the signing key into both images
+- `keys/dev.pem` — private signing key (git-ignored, keep a backup
+  outside the repo); `keys/dev.pub` — public half MCUboot embeds
+
+Console expectation after `just flash`: the MCUboot banner first
+(`I: Starting bootloader`), then the app heartbeat
+(`v0.1.0-mcuboot-slot0`).
+
 ## Development environment
 
 Zephyr **v4.3.0** (pinned in `app/west.yml`) on the STM32H7B3I-DK,
@@ -26,14 +50,19 @@ flashing runs host-side.
 # one-time in the sandbox: assemble the Zephyr SDK (~350 MB)
 just sdk
 
+# one-time: generate the MCUboot signing keys (RSA2048)
+just keys
+
 # one-time: fetch the Zephyr workspace (west init -l app && west update)
 just west-update
 
-# build (default app target: stm32h7b3i_dk)
+# build (sysbuild: MCUboot + signed app for stm32h7b3i_dk)
 just build                 # or: scripts/build.sh
 
-# flash from the host — ensures the app is built first (the step
-# skips when already done)
+# inspect the signed image header/TLVs (version, RSA signature)
+just imginfo
+
+# flash from the host — programs mcuboot + the signed app to slot0
 just flash                 # or: scripts/flash.sh
 
 # bounded console capture (60 s, then detaches; extra args override —
@@ -66,6 +95,8 @@ target) — no proprietary tools and no CMSIS pack fetching needed
 the OSPI MEMMAP variant, which the internal-flash OTA layout does not
 need. `FLASH_RUNNER=jlink` remains available for an external J-Link.
 
-The app is currently empty — `app/src/main.c` boots, logs a version
-line, and sleeps. The OTA chain is built on this skeleton step by step
-per the milestones in the bootstrap file.
+The app is currently a heartbeat skeleton — `app/src/main.c` boots
+under MCUboot, logs a versioned line, and sleeps. The OTA chain
+continues per the milestones in the bootstrap file: WiFi bring-up
+(adafruit_winc1500 shield), mcumgr over UDP, the first OTA round-trip,
+and the revert test.

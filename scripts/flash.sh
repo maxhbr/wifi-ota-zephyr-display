@@ -63,15 +63,19 @@ if ! REPO_ROOT=$(repo_root); then
 fi
 cd "$REPO_ROOT" || exit 1
 
-# runners.yaml is what west genuinely needs (it names the image file);
+# runners.yaml is what west genuinely needs (it names the image files
+# and the flash order — sysbuild flashes mcuboot first, then the app);
 # the elf check is the sanity proxy for a completed build.
-if [[ ! -f build/zephyr/runners.yaml || ! -f build/zephyr/zephyr.elf ]]; then
-	echo "flash: no built image (build/zephyr/runners.yaml or zephyr.elf missing) in $REPO_ROOT" >&2
+APP_IMG_DIR="build/app"
+if [[ ! -f "$APP_IMG_DIR/zephyr/runners.yaml" || ! -f "$APP_IMG_DIR/zephyr/zephyr.elf" ]] \
+		|| [[ ! -f build/mcuboot/zephyr/zephyr.elf ]]; then
+	echo "flash: no built image ($APP_IMG_DIR/zephyr/runners.yaml, zephyr.elf or build/mcuboot missing) in $REPO_ROOT" >&2
 	echo "  build first: scripts/build.sh (or nix run .#build)" >&2
 	exit 2
 fi
 
-if ! command -v west >/dev/null 2>&1; then
+if ! command -v west >/dev/null 2>&1 \
+		&& ! python3 -c 'import west' >/dev/null 2>&1; then
 	echo "flash: west not found on the host" >&2
 	echo "  install west/Zephyr (or run via nix run .#flash)" >&2
 	exit 3
@@ -81,11 +85,22 @@ fi
 # build in build/zephyr/runners.yaml (the stm32h7b3i_dk board.cmake wires
 # openocd with --target-handle=_CHIPNAME.cpu0 and support/openocd.cfg).
 #
+# west runs as a python module of the pythonEnv interpreter when
+# available (see scripts/build.sh for why: every nix west launcher
+# prepends its own pythons to PATH, which breaks sysbuild child images
+# during the flash step's rebuild). On the host without the env, plain
+# `west` is used.
+WEST=(west)
+if [[ -n "${PY_ENV:-}" && -x "$PY_ENV/bin/python3" ]] \
+		&& "$PY_ENV/bin/python3" -c 'import west' >/dev/null 2>&1; then
+	WEST=("$PY_ENV/bin/python3" -m west)
+fi
+
 # Default runner: openocd (see header). FLASH_RUNNER overrides it.
 RUNNER="${FLASH_RUNNER:-openocd}"
 
-echo "==> west flash -d build -r $RUNNER"
-west flash -d build -r "$RUNNER"
+echo "==> ${WEST[*]} flash -d build -r $RUNNER"
+"${WEST[@]}" flash -d build -r "$RUNNER"
 
 echo "==> done."
 
