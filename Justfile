@@ -27,25 +27,27 @@ pristine:
 
 # Flash the STM32H7B3I-DK from the host (openocd over the onboard
 # STLINK-V3E probe — mainline OpenOCD has H7 support, no proprietary
-# tools and no CMSIS pack fetching needed). Ensures the app is built
-# first — the dependency is incremental, so it costs ~nothing when
-# already done and only does work when necessary.
-flash *args: build
+# tools and no CMSIS pack fetching needed). Ensures the SDK is patched
+# for this environment and the app is built first — both dependencies
+# are incremental/idempotent, so they cost ~nothing when already done
+# and only do work when necessary (an SDK assembled with an outdated
+# patch style is repaired in place, no re-download).
+flash *args: sdk build
     ./scripts/log-run.sh just-flash ./scripts/flash.sh {{ args }}
 
 # Host-side: flash (with the same build prerequisite), then
 # connect the serial console (tio, interactive — quit: ctrl-t q)
-flash-console: build
+flash-console: sdk build
     ./scripts/flash.sh --tio
 
 # Host-side: flash, then capture the console for a bounded time and
 # detach automatically — the full hands-free bench loop. Extra args
 # (device) forward to attach.sh.
-flash-console-60s *args: build
+flash-console-60s *args: sdk build
     ./scripts/flash.sh
     ./scripts/log-run.sh just-flash-console-60s ./scripts/attach.sh 60 {{ args }}
 
-flash-console-10s *args: build
+flash-console-10s *args: sdk build
     ./scripts/flash.sh
     ./scripts/log-run.sh just-flash-console-10s ./scripts/attach.sh 10 {{ args }}
 
