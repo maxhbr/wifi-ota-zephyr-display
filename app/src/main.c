@@ -21,6 +21,7 @@
 #include <zephyr/net/wifi_mgmt.h>
 #include <zephyr/net/dhcpv4.h>
 #include <zephyr/net/net_ip.h>
+#include <zephyr/dfu/mcuboot.h>
 
 #include "wifi_credentials.h"
 
@@ -93,6 +94,38 @@ static void ipv4_event_handler(struct net_mgmt_event_callback *cb,
 			LOG_INF("wifi: DHCP lease %s", buf);
 		}
 		state = APP_WIFI_IPV4;
+
+		/* Milestone 4 self-confirm: the app is only permanent once it
+		 * has proven it can do its job. MCUboot's revert semantics
+		 * (swap-type TEST): an unconfirmed image that resets rolls
+		 * back to the previous slot at the next boot — so confirming
+		 * HERE (WiFi associated + DHCP lease = the self-test) means a
+		 * broken OTA image that cannot reach wifi auto-reverts instead
+		 * of bricking the device. That is milestone 5's revert test's
+		 * safety net: the human only has to power-cycle.
+		 *
+		 * Running under MCUboot is a build-time given
+		 * (CONFIG_BOOTLOADER_MCUBOOT=y), no runtime check needed.
+		 * The handler fires per address — confirm exactly once. */
+		static bool img_confirmed;
+
+		if (!img_confirmed) {
+			img_confirmed = true;
+			if (boot_is_img_confirmed()) {
+				/* e.g. the direct-flashed slot0 image, or a
+			 * confirmed OTA: the write would succeed too, but
+			 * there is nothing to mark — say so and skip it. */
+				LOG_INF("image already confirmed");
+			} else if (boot_write_img_confirmed() == 0) {
+				LOG_INF("image confirmed (self-test passed: wifi up + dhcp)");
+			} else {
+				/* Unconfirmed still: the next reset reverts to the
+			 * previous slot — which is exactly the intended
+			 * behavior for an image whose self-test passed but
+			 * whose flash write failed. */
+				LOG_WRN("image confirm write failed (still revertible)");
+			}
+		}
 	}
 }
 
