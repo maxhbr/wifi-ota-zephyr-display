@@ -47,9 +47,17 @@ winc-fw:
 updater-build:
     ./scripts/log-run.sh just-updater-build ./scripts/build.sh --updater
 
-# Host-side: build + flash the updater, then capture 60 s of console —
-# the full bench loop for the one-shot burn (phases, progress and the
-# verify + re-probe verdict all print on the console).
+# Host-side: build + flash the updater, then capture 180 s of console —
+# the full bench loop for the one-shot burn. 180 s (not 60): the burn
+# itself is fast, but phase 5 re-boots the chip through bootrom +
+# firmware load before the verdict prints, and the whole run (with
+# evidence) belongs in one durable log.
+updater-flash-console-180s *args: sdk winc-fw
+    ./scripts/build.sh --updater
+    ./scripts/flash.sh
+    ./scripts/log-run.sh just-updater-flash-console-180s ./scripts/attach.sh 180 {{ args }}
+
+# Short variant for quick checks
 updater-flash-console-60s *args: sdk winc-fw
     ./scripts/build.sh --updater
     ./scripts/flash.sh

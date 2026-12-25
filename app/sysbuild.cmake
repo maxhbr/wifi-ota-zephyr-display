@@ -44,6 +44,15 @@ set(signing_key_script "${APP_DIR}/sysbuild/signing-key.cmake")
 # setting must (see the signing key saga above).
 if(DEFINED ENV{WINC1500_FW_UPDATER} AND NOT "$ENV{WINC1500_FW_UPDATER}" STREQUAL "")
   set_config_bool(${DEFAULT_IMAGE} CONFIG_APP_WINC1500_FW_UPDATER y)
+  # The updater streams ~1000 SPI transactions (erase/write/verify of
+  # 413 KB). The verbose-startup debug logs (SPI/WIFI at DBG, added to
+  # hunt the blank-console bug) cost ~125 ms of 115200-baud console
+  # PER TRANSACTION and would stretch the burn from ~1 min to over an
+  # hour. The updater's own phase/progress prints are the signal;
+  # silence the driver firehose for this mode only (merges after
+  # prj.conf, same as the updater symbol itself).
+  set_config_bool(${DEFAULT_IMAGE} CONFIG_SPI_LOG_LEVEL_OFF y)
+  set_config_bool(${DEFAULT_IMAGE} CONFIG_WIFI_LOG_LEVEL_OFF y)
 endif()
 
 get_property(conf_scripts TARGET ${DEFAULT_IMAGE} PROPERTY IMAGE_CONF_SCRIPT)
