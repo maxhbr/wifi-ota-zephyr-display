@@ -1,6 +1,6 @@
-From 6166199a3b4c623601144eadf2aedef1099fd35f Mon Sep 17 00:00:00 2001
+From 41fec6bd4cdfa2736c0f8aa12e943242b3812187 Mon Sep 17 00:00:00 2001
 From: sandbox-agent <agent@localhost>
-Date: Fri, 25 Dec 2026 23:03:28 +0100
+Date: Fri, 25 Dec 2026 23:19:56 +0100
 Subject: [PATCH] wifi: winc1500: fix the UDP receive path for offloaded
  sockets
 MIME-Version: 1.0
@@ -11,7 +11,7 @@ The driver has never worked for UDP sockets: every datagram was
 delivered without a source address, and the first UDP socket alone
 already indexed past the end of socket_data[].
 
-Three fixes:
+Four fixes:
 
 - handle_socket_msg_recv(): the ASF firmware delivers the sender's
   address in tstrSocketRecvMsg.strRemoteAddr (sin_port/sin_addr;
@@ -29,20 +29,22 @@ Three fixes:
   the remote address. TCP keeps recv(): a connected stream socket
   has a known peer and no per-datagram source to report.
 
-- socket_data[] sizing: ASF socket IDs are 0..TCP_SOCK_MAX-1 for
-  TCP and TCP_SOCK_MAX..TCP_SOCK_MAX+UDP_SOCK_MAX-1 for UDP
-  (u8SockID + TCP_SOCK_MAX), i.e. up to 10 — but the array was sized
-  WIFI_WINC1500_OFFLOAD_MAX_SOCKETS (default 2), so the first UDP
-  socket indexed out of bounds. Size it TCP_SOCK_MAX + UDP_SOCK_MAX
-  (mirrored from the vendor HAL's socket.h, which the driver cannot
-  include because it #defines __SOCKET_H__), and additionally reject
-  out-of-range IDs in winc1500_get().
+- winc1500_socket_cb(): handle SOCKET_MSG_RECVFROM with the same
+  handler as SOCKET_MSG_RECV. The ASF tags the recv reply by how
+  the receive was armed; a socket armed via recvfrom() replies as
+  RECVFROM, which the switch silently dropped — datagrams arrived
+  from the firmware and were never delivered to the socket layer.
+
+- socket_data[] sizing: the ASF allocates UDP socket IDs from the
+  upper end of its ID range (u8SockID + TCP_SOCK_MAX, i.e. 7..10);
+  size the array for the full ASF range and reject out-of-range
+  IDs in winc1500_get() instead of indexing out of bounds.
 ---
- drivers/wifi/winc1500/wifi_winc1500.c | 69 +++++++++++++++++++++++++--
- 1 file changed, 64 insertions(+), 5 deletions(-)
+ drivers/wifi/winc1500/wifi_winc1500.c | 75 +++++++++++++++++++++++++--
+ 1 file changed, 70 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/wifi/winc1500/wifi_winc1500.c b/drivers/wifi/winc1500/wifi_winc1500.c
-index b0788a04c5..70fb73b679 100644
+index b0788a04c5..e145e2fc65 100644
 --- a/drivers/wifi/winc1500/wifi_winc1500.c
 +++ b/drivers/wifi/winc1500/wifi_winc1500.c
 @@ -55,6 +55,8 @@ NMI_API sint16 winc1500_socket_sendto(SOCKET sock, void *pvSendBuffer,
@@ -156,6 +158,19 @@ index b0788a04c5..70fb73b679 100644
  		if (sd->recv_cb) {
  			sd->recv_cb(sd->context,
  				    sd->rx_pkt,
+@@ -946,6 +1005,12 @@ static void winc1500_socket_cb(SOCKET sock, uint8 message, void *pvMsg)
+ 	case SOCKET_MSG_SEND:
+ 		break;
+ 	case SOCKET_MSG_RECV:
++	case SOCKET_MSG_RECVFROM:
++		/* RECVFROM carries the same tstrSocketRecvMsg as RECV —
++		 * the ASF just tags the reply by how the receive was armed
++		 * (recv() vs recvfrom()); winc1500_recv() arms recvfrom()
++		 * for UDP sockets so the reply carries the peer address.
++		 */
+ 		if (!handle_socket_msg_recv(sock, sd, pvMsg)) {
+ 			return;
+ 		}
 -- 
 2.56.1
 
