@@ -116,14 +116,27 @@ static void ipv4_event_handler(struct net_mgmt_event_callback *cb,
 			 * confirmed OTA: the write would succeed too, but
 			 * there is nothing to mark — say so and skip it. */
 				LOG_INF("image already confirmed");
-			} else if (boot_write_img_confirmed() == 0) {
-				LOG_INF("image confirmed (self-test passed: wifi up + dhcp)");
 			} else {
-				/* Unconfirmed still: the next reset reverts to the
-			 * previous slot — which is exactly the intended
-			 * behavior for an image whose self-test passed but
-			 * whose flash write failed. */
-				LOG_WRN("image confirm write failed (still revertible)");
+				int rc = boot_write_img_confirmed();
+
+				if (rc == 0) {
+					LOG_INF("image confirmed (self-test passed: wifi up + dhcp)");
+				} else {
+					/* Unconfirmed still: the next reset reverts to the
+					 * previous slot — the intended behavior for an
+					 * image whose confirm write failed.
+					 *
+					 * rc is bootutil's (BOOT_EBADVECT etc.,
+					 * bootutil_public.h): a direct-flashed slot0 with
+					 * factory-garbage trailer (magic=bad,
+					 * pre-mass-erase — see scripts/erase-flash.sh)
+					 * lands here with BOOT_EBADVECT; harmless, no swap
+					 * ever involved it, and `just erase` clears it.
+					 * Print it: this line is the bench's window into
+					 * the trailer state. */
+					LOG_WRN("image confirm write failed (%d), still revertible",
+						rc);
+				}
 			}
 		}
 	}
