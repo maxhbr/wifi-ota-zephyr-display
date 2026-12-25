@@ -218,6 +218,57 @@ Options (need a human decision — none are "just config"):
    WiFi socket path and unblocks the OTA chain — but it changes the
    demo story (laptop cable instead of over-the-air).
 
+### Milestone 4 status: the first OTA round-trip PASSED over the
+   air (verified live, 2025-12-25)
+
+The full chain ran against the board at 192.168.1.76, no cable
+involved: upload a signed v0.2.0 to slot1 over
+SMP/UDP/WiFi/WINC1500, mark it pending-test, reset, MCUboot swaps
+slot1→slot0, the new image boots, brings up WiFi+DHCP and
+self-confirms. `scripts/smp-probe.py` grew the subcommands that
+drove it (`state`, `upload`, `test`, `reset`, plus `echo` and
+`confirm`):
+
+    python3 scripts/smp-probe.py state  192.168.1.76
+    python3 scripts/smp-probe.py upload 192.168.1.76 \
+        build/app/zephyr/zephyr.signed.bin          # 137 chunks, 0 retries
+    python3 scripts/smp-probe.py test   192.168.1.76 <sha256-hex>
+    python3 scripts/smp-probe.py reset  192.168.1.76
+    python3 scripts/smp-probe.py state  192.168.1.76   # after ~15 s + ~20 s
+
+Before/after (image list, the oracle for the whole milestone —
+the console is not needed):
+
+    before: slot 0 v0.1.0 [active|confirmed]   (slot 1: empty)
+    after upload+test: slot 0 v0.1.0 [active|confirmed];
+                       slot 1 v0.2.0 [pending]
+    after reset (~15 s): slot 0 v0.2.0 [active|confirmed];
+                         slot 1 v0.1.0
+
+The `[confirmed]` on v0.2.0 within ~20 s of boot is the app's
+milestone-4 self-confirm doing its job (WiFi+DHCP passed, then
+`boot_write_img_confirmed()`), exactly as designed — so the
+earlier "image confirm write failed (4)" seen on the directly
+direct-flashed v0.1.0 does not reproduce on the swapped image.
+Upload facts: 139284-byte signed image, 1024-byte data chunks
+(1100-byte datagrams, well under the 1500 MTU), 10 ms pacing,
+137 datagrams, zero retries or drops — the WINC1500 single-RX-
+buffer hazard (BUF_CTR=1) never bit at this rate; `--chunk` and
+`--pacing-ms` exist if it ever does.
+
+Wire-protocol notes recorded for the next round (all verified in
+the v4.3.0 tree, see the script docstring): ops READ=0/RSP=1,
+WRITE=2/RSP=3; upload is IMG id 1 WRITE `{image:0, data, off,
+len[, sha]}` with `image:0` = auto-select the unused slot (never
+hardcode slot 1), replies `{off:N}`; errors are `{err:{group,rc}}`
+(not a bare `rc` — LEGACY_RC_BEHAVIOUR is off); the v4.3.0 state
+write has NO "test" key — `{hash, confirm:false}` marks
+pending-test, `{hash, confirm:true}` (or hash-less) confirms;
+OS reset is id 5 WRITE with an empty map, replies `{}` then
+reboots from the workqueue. The board's SMP replies use
+*indefinite-length* CBOR maps (`0xbf ... 0xff`), which the
+hand-rolled decoder handles alongside definite-length forms.
+
 ## Repo bootstrap (mirror the zephyr-gps-tracker bench)
 
 Proven workflow to copy: west workspace at the repo root
