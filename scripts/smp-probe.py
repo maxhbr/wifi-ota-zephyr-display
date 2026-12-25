@@ -44,15 +44,11 @@ def cbor_map(pairs) -> bytes:
 
 
 def smp_packet(op, group, ident, seq, payload=b"") -> bytes:
-    hdr = struct.pack("<BBHBB",
-                      op | (SMP_VERSION << 3),
-                      0,               # flags
-                      len(payload),    # nh_len
-                      group,
-                      0)
-    # note the header is <op, flags, len16, group16, seq, id> — pack
-    # properly: seq and id are separate bytes after group
-    hdr = struct.pack("<BBHHBB",
+    # SMP header fields are BIG-ENDIAN (network order) per the
+    # MCUmgr wire spec — the first live probe packed little-endian
+    # and the board answered {"rc": 9} (payload-length decode
+    # error) from a 13-byte payload it read as 3328.
+    hdr = struct.pack(">BBHHBB",
                       op | (SMP_VERSION << 3), 0, len(payload),
                       group, seq, ident)
     return hdr + payload
@@ -67,8 +63,8 @@ def probe(sock, addr, name, packet):
         return False
     op = data[0] & 0x7
     flags = data[1]
-    (length,) = struct.unpack("<H", data[2:4])
-    (group,) = struct.unpack("<H", data[4:6])
+    (length,) = struct.unpack(">H", data[2:4])
+    (group,) = struct.unpack(">H", data[4:6])
     seq, ident = data[6], data[7]
     payload = data[8:8 + length]
     ok = op == 1  # MGMT_OP_READ_RSP = 1, WRITE_RSP = 3; echo is a read
