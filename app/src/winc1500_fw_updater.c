@@ -67,6 +67,61 @@ LOG_MODULE_REGISTER(winc1500_fw_updater, LOG_LEVEL_INF);
  */
 #define BOOT_CHECK_TIMEOUT_S 10
 
+/* Flash pinmux register (GPIO15–18 = the WINC's internal SPI flash
+ * pins) and the pin patterns the ASF HAL uses on them. */
+#define WINC_FLASH_PINMUX_REG 0x1410
+#define WINC_FLASH_PINMUX_MASK (0x7777ul << 12)
+#define WINC_FLASH_PINMUX_ON  (0x1111ul << 12)
+
+/* Connect the WINC's internal SPI flash to its bus — the CORRECTED
+ * enable sequence from the 19.7.11 ASF driver. The 19.5.2 copy in
+ * our tree is buggy: after the enable branch it runs the
+ * "minimize leakage" tail UNCONDITIONALLY, clearing the pinmux
+ * again — calling it DISCONNECTS the flash (RDID 0xffffffff, every
+ * status poll spins; the 20261225-204110 failure). The bootrom
+ * normally leaves the flash connected while loading firmware, which
+ * is why the 20:49 run still saw RDID succeed with the old firmware
+ * booting — but with a BLANK flash the bootrom load fails and never
+ * connects it (the 20261225-214049 RDID: 0 Mb failure). The updater
+ * therefore connects the flash itself, after download mode:
+ * pinmux ON, then release the flash from deep power-down (0xab),
+ * both exactly as the fixed upstream spi_flash_enable(1) does. */
+static sint8 flash_connect(void)
+{
+	uint32 val = 0;
+	sint8 ret;
+
+	if (REV(nmi_get_chipid()) < REV_3A0) {
+		/* pre-3A0 silicon: no pinmux dance needed */
+		return M2M_SUCCESS;
+	}
+
+	ret = nm_read_reg_with_ret(WINC_FLASH_PINMUX_REG, &val);
+	if (ret != M2M_SUCCESS) {
+		return ret;
+	}
+	val &= ~WINC_FLASH_PINMUX_MASK;
+	val |= WINC_FLASH_PINMUX_ON;
+	nm_write_reg(WINC_FLASH_PINMUX_REG, val);
+
+	/* release from deep power-down: 0xab (RES) via the same SPI-flash
+	 * command path the HAL uses (leaves low-power mode) */
+	{
+		uint32 dummy = 0;
+
+		nm_write_reg(0x10208 /* SPI_FLASH_DATA_CNT */, 0);
+		nm_write_reg(0x1020c /* SPI_FLASH_BUF1 */, 0xab);
+		nm_write_reg(0x10214 /* SPI_FLASH_BUF_DIR */, 0x1);
+		nm_write_reg(0x1021c /* SPI_FLASH_DMA_ADDR */, 0);
+		nm_write_reg(0x10204 /* SPI_FLASH_CMD_CNT */, 1 | (1 << 7));
+		do {
+			dummy = nm_read_reg(0x10218 /* SPI_FLASH_TR_DONE */);
+		} while (dummy != 1);
+	}
+
+	return M2M_SUCCESS;
+}
+
 /* Bounded wait for the WINC bootrom to finish its flash load and
  * hand off to the firmware (BOOTROM_REG reaches M2M_FINISH_BOOT_ROM
  * when the bootrom is done; the state register then reflects the
@@ -170,11 +225,18 @@ int main(void)
 	LOG_INF("download mode ok, chip id 0x%08lx",
 		(unsigned long)nmi_get_chipid());
 
-	/* --- phase 1b: the flash must answer before anything touches it --
-	 * RDID is the gate: with the flash disconnected, the erase's
-	 * status poll would spin forever on 0xff (the 20261225-204110
-	 * failure mode). spi_flash_get_size() returns the capacity in
-	 * Mbit (this shield carries a 4 Mb = 512 KB part). */
+	/* --- phase 1b: connect the flash, then verify it answers -------
+	 * The bootrom connects the flash only when it successfully loads
+	 * firmware; on a blank flash it never does (the 214049 RDID: 0 Mb
+	 * run). flash_connect() does the corrected enable sequence;
+	 * RDID then gates: with the flash disconnected, the erase's status
+	 * poll would spin forever on 0xff. spi_flash_get_size() returns
+	 * capacity in Mbit (this shield carries a 4 Mb = 512 KB part). */
+	ret = flash_connect();
+	if (ret != M2M_SUCCESS) {
+		LOG_ERR("flash connect failed (%d) — aborting", ret);
+		goto fail;
+	}
 	{
 		uint32_t flash_mb = spi_flash_get_size();
 
