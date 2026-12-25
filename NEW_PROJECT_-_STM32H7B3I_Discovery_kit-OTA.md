@@ -158,6 +158,27 @@ fetching needed (unlike the MCXN pyocd route).
 
 ## Known pitfalls
 
+- **Sysbuild key wiring** (hit in milestone 1): sysbuild's stock glue
+  forwards `SB_CONFIG_BOOT_SIGNATURE_KEY_FILE` to both images by
+  appending to each image's CONFIG property, written out as the
+  child's `.config.sysbuild`, which the child Kconfig pass merges
+  LAST — it beats defconfig, prj.conf and even CLI `-D` assignments.
+  Any earlier append (e.g. from `app/sysbuild.cmake`
+  `set_property(APPEND_STRING ... CONFIG ...)`) LOSES for the app
+  image: the app gets signed with MCUboot's default
+  `root-rsa-2048.pem` while the bootloader embeds our key →
+  "Image in the primary slot is not valid!". The override that
+  wins is an `IMAGE_CONF_SCRIPT` entry appended AFTER the stock
+  scripts (`app/sysbuild/signing-key.cmake`, registered from
+  `app/sysbuild.cmake`). Verify offline before flashing:
+  `imgtool.py verify -k keys/dev.pem build/app/zephyr/zephyr.signed.bin`.
+- **Stale trailer bytes**: openocd `flash write_image erase` erases
+  only the sectors it writes; MCUboot's per-slot trailer (last
+  sector of each slot) lives far beyond the flashed image. Factory
+  demo / pre-MCUboot firmware leaves garbage there →
+  "Primary image: magic=bad" (bootable but can skew swap/revert).
+  `just erase` (openocd `stm32h7x mass_erase 0`) once before the
+  first MCUboot flash fixes it.
 - **Solder bridges**: ST DKs route some Arduino header pins through
   SB bridges (the board dts comments mention SB3–SB5 for CAN). If
   SPI2 or D10–D13 is dead on the shield, check the SBs in the DK

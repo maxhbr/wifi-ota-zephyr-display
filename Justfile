@@ -67,6 +67,16 @@ attach-60s *args:
 attach-10s *args:
     ./scripts/log-run.sh just-attach-10s ./scripts/attach.sh 10 {{ args }}
 
+# Host-side: mass-erase the whole internal flash (2 MB, both banks).
+# openocd's flash write only erases the sectors it writes, but MCUboot
+# keeps swap bookkeeping (the trailer) in the LAST sector of each
+# slot — the ST factory demo leaves garbage there, which shows up as
+# "Primary image: magic=bad" and can skew swap/revert decisions.
+# Run once before the first MCUboot flash (and after any non-MCUboot
+# firmware was on the chip).
+erase:
+    ./scripts/erase-flash.sh
+
 # Fetch the Zephyr workspace (one-time; idempotent when already initialized)
 west-update:
     #!/usr/bin/env bash
