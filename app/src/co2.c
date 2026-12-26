@@ -40,7 +40,7 @@
 
 LOG_MODULE_REGISTER(co2);
 
-#define CO2_SERVER "192.168.1.192"
+#define CO2_SERVER "192.168.1.92"
 #define CO2_PORT   8466
 /* /air serves CO2 plus indoor and outdoor temperature in one JSON
  * body, so one request covers the whole display (temps stored now,
