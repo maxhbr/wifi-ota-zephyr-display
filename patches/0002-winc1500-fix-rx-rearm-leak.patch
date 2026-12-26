@@ -71,14 +71,20 @@ the tiny rx pool leaks one buffer per dead arm and exhausts), the
 rx_armed flag is cleared, and the status is logged so the dead arm
 is at least visible on the console.
 
-Also (temporary diagnostics, to be dropped once the TCP fetch
-diagnosis converges): every recv arm logs "arm recv: socket N cb %p
--> ret" so a rejected/absent arm is visible, and the SOCKET_MSG_SEND
-reply logs the ASF-reported sent-bytes count (a 0/negative there
-means the request never really left the chip).
+Also: winc1500_recv() defers the actual ASF arm while a TCP socket is
+not yet connected, installing only the callback. The socket layer
+arms a recv before connecting on purpose (race avoidance), but the
+ASF accepts the command and the firmware instantly rejects it with
+"connection closed" (tstrSocketRecvMsg, NULL buffer, status 0) — and
+from then on the socket never delivers data again, even after a
+re-arm on the connected socket (observed live: connect ok, send ok,
+recv armed post-connect, zero delivery). The send-time re-arm (the
+socket layer re-arms before EVERY send) does the real arming once the
+firmware socket is connected. UDP sockets and connected TCP sockets
+arm exactly as before.
 ---
 --- a/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 10:40:01.066134254 +0100
-+++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 11:04:09.166156607 +0100
++++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 12:01:29.592996406 +0100
 @@ -154,6 +154,14 @@
  	void				*accept_user_data;
  	struct net_pkt			*rx_pkt;
@@ -131,7 +137,35 @@ means the request never really left the chip).
  
  	return 0;
  }
-@@ -614,6 +641,7 @@
+@@ -590,6 +617,27 @@
+ 		return 0;
+ 	}
+ 
++	/* Arming a recv on a TCP socket that is not connected yet
++	 * poisons the firmware socket: the ASF accepts the command
++	 * (bIsRecvPending is set) and the firmware instantly answers
++	 * "connection closed" (tstrSocketRecvMsg with NULL buffer,
++	 * status 0) — and from then on the socket never delivers
++	 * again, even though a later re-arm on the connected socket
++	 * gets no reject. Observed live: connect ok, send 60 B, recv
++	 * armed, and no data ever arrives. The socket layer installs
++	 * a recv callback before connecting on purpose (race
++	 * avoidance, and it re-arms before every send), so the arm
++	 * here is DEFERRED, not skipped: install the callback and let
++	 * the guaranteed send-time re-arm do the actual arming once
++	 * the firmware socket is connected.
++	 */
++	if (net_context_get_type(context) == SOCK_STREAM &&
++	    net_context_get_state(context) != NET_CONTEXT_CONNECTED) {
++		LOG_DBG("defer arm: socket %d not connected (state %d)",
++			socket, net_context_get_state(context));
++		return 0;
++	}
++
+ 	ret = prepare_pkt(&w1500_data.socket_data[socket]);
+ 	if (ret) {
+ 		LOG_ERR("Could not reserve packet buffer");
+@@ -614,6 +662,7 @@
  				   w1500_data.socket_data[socket].pkt_buf->data,
  				   CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE, timeout);
  	}
@@ -139,7 +173,7 @@ means the request never really left the chip).
  	if (ret) {
  		LOG_ERR("recv error %d %s!",
  			ret, socket_error_string(ret));
-@@ -636,7 +664,14 @@
+@@ -636,7 +685,14 @@
  	context->flags &= ~NET_CONTEXT_REMOTE_ADDR_SET;
  	ret = winc1500_close(sock);
  
@@ -155,7 +189,7 @@ means the request never really left the chip).
  
  	memset(sd, 0, sizeof(struct socket_data));
  
-@@ -822,8 +857,15 @@
+@@ -822,8 +878,15 @@
  {
  	tstrSocketConnectMsg *strConnMsg = (tstrSocketConnectMsg *)pvMsg;
  
@@ -173,7 +207,7 @@ means the request never really left the chip).
  
  	if (!strConnMsg->s8Error) {
  		net_context_set_state(sd->context, NET_CONTEXT_CONNECTED);
-@@ -845,6 +887,13 @@
+@@ -845,6 +908,13 @@
  	tstrSocketRecvMsg *pstrRx = (tstrSocketRecvMsg *)pvMsg;
  
  	if ((pstrRx->pu8Buffer != NULL) && (pstrRx->s16BufferSize > 0)) {
@@ -187,7 +221,7 @@ means the request never really left the chip).
  		net_buf_add(sd->pkt_buf, pstrRx->s16BufferSize);
  		net_pkt_cursor_init(sd->rx_pkt);
  
-@@ -876,11 +925,32 @@
+@@ -876,11 +946,32 @@
  			}
  	} else if (pstrRx->pu8Buffer == NULL) {
  		if (pstrRx->s16BufferSize == SOCK_ERR_CONN_ABORTED) {
@@ -220,7 +254,7 @@ means the request never really left the chip).
  	}
  	return true;
  }
-@@ -1003,6 +1073,12 @@
+@@ -1003,6 +1094,12 @@
  
  		break;
  	case SOCKET_MSG_SEND:
