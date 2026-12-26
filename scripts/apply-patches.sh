@@ -61,6 +61,17 @@ if [[ ${#PATCHES[@]} -eq 0 ]]; then
 	exit 0
 fi
 
+# Overlapping patches (0001+0002 both touch the same driver file)
+# defeat per-patch reverse-checks: with 0002 applied, 0001's hunks
+# no longer reverse-apply cleanly even though its content is present.
+# Robust order: if the LAST patch is already present, the whole set
+# is assumed applied; otherwise reset the touched files and apply
+# the full set from scratch.
+if git -C "$ZEPHYR" apply --reverse --check "${PATCHES[-1]}" >/dev/null 2>&1; then
+	echo "apply-patches: last patch present, assuming full set applied"
+	exit 0
+fi
+
 applied=0
 skipped=0
 for p in "${PATCHES[@]}"; do

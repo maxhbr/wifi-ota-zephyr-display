@@ -71,11 +71,14 @@ the tiny rx pool leaks one buffer per dead arm and exhausts), the
 rx_armed flag is cleared, and the status is logged so the dead arm
 is at least visible on the console.
 
-Also: handle_socket_msg_connect() logs ERR only for real failures;
-the routine success path is DBG (upstream logged ERR "error 0").
+Also (temporary diagnostics, to be dropped once the TCP fetch
+diagnosis converges): every recv arm logs "arm recv: socket N cb %p
+-> ret" so a rejected/absent arm is visible, and the SOCKET_MSG_SEND
+reply logs the ASF-reported sent-bytes count (a 0/negative there
+means the request never really left the chip).
 ---
 --- a/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 10:40:01.066134254 +0100
-+++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 10:58:52.630658855 +0100
++++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 11:04:09.166156607 +0100
 @@ -154,6 +154,14 @@
  	void				*accept_user_data;
  	struct net_pkt			*rx_pkt;
@@ -128,7 +131,15 @@ the routine success path is DBG (upstream logged ERR "error 0").
  
  	return 0;
  }
-@@ -636,7 +663,14 @@
+@@ -614,6 +641,7 @@
+ 				   w1500_data.socket_data[socket].pkt_buf->data,
+ 				   CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE, timeout);
+ 	}
++	LOG_DBG("arm recv: socket %d cb %p -> %d", socket, cb, ret);
+ 	if (ret) {
+ 		LOG_ERR("recv error %d %s!",
+ 			ret, socket_error_string(ret));
+@@ -636,7 +664,14 @@
  	context->flags &= ~NET_CONTEXT_REMOTE_ADDR_SET;
  	ret = winc1500_close(sock);
  
@@ -144,7 +155,7 @@ the routine success path is DBG (upstream logged ERR "error 0").
  
  	memset(sd, 0, sizeof(struct socket_data));
  
-@@ -822,8 +856,15 @@
+@@ -822,8 +857,15 @@
  {
  	tstrSocketConnectMsg *strConnMsg = (tstrSocketConnectMsg *)pvMsg;
  
@@ -162,7 +173,7 @@ the routine success path is DBG (upstream logged ERR "error 0").
  
  	if (!strConnMsg->s8Error) {
  		net_context_set_state(sd->context, NET_CONTEXT_CONNECTED);
-@@ -845,6 +886,13 @@
+@@ -845,6 +887,13 @@
  	tstrSocketRecvMsg *pstrRx = (tstrSocketRecvMsg *)pvMsg;
  
  	if ((pstrRx->pu8Buffer != NULL) && (pstrRx->s16BufferSize > 0)) {
@@ -176,7 +187,7 @@ the routine success path is DBG (upstream logged ERR "error 0").
  		net_buf_add(sd->pkt_buf, pstrRx->s16BufferSize);
  		net_pkt_cursor_init(sd->rx_pkt);
  
-@@ -876,11 +924,32 @@
+@@ -876,11 +925,32 @@
  			}
  	} else if (pstrRx->pu8Buffer == NULL) {
  		if (pstrRx->s16BufferSize == SOCK_ERR_CONN_ABORTED) {
@@ -209,3 +220,16 @@ the routine success path is DBG (upstream logged ERR "error 0").
  	}
  	return true;
  }
+@@ -1003,6 +1073,12 @@
+ 
+ 		break;
+ 	case SOCKET_MSG_SEND:
++		/* The ASF delivers s16SentBytes here — log it: a SEND
++		 * reply with 0/negative bytes means the request never
++		 * really left (diagnosing the silent TCP fetch).
++		 */
++		LOG_DBG("SEND reply: socket %d sent %d", sock,
++			*(sint16 *)pvMsg);
+ 		break;
+ 	case SOCKET_MSG_RECV:
+ 	case SOCKET_MSG_RECVFROM:
