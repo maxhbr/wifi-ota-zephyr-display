@@ -92,6 +92,10 @@ if(CONFIG_APP_WINC1500_FW_UPDATER)
 		)
 else()
 	target_sources(app PRIVATE src/main.c)
+	target_sources(app PRIVATE src/ui/ui.c)
+	# src/ on the include path so src/ui/*.h can reach shared headers
+	# (wifi_state.h) without ../ hopping
+	target_include_directories(app PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src")
 endif()
 
 # --- Wi-Fi credentials from .env (never committed, never typed twice) ---

@@ -12,6 +12,11 @@
  * regression oracle for the whole OTA chain: the version string is
  * what milestone 4 bumps, and the WiFi state is what mcumgr-over-UDP
  * (milestone 3) rides on.
+ *
+ * Milestone 6 (display): mirror the same link state on the board's
+ * TFT (LTDC + LVGL, see src/ui/) — the UI is the board's core from
+ * here on; this file only feeds it state and keeps the console
+ * heartbeat untouched as the regression oracle.
  */
 
 #include <zephyr/kernel.h>
@@ -22,21 +27,19 @@
 #include <zephyr/net/dhcpv4.h>
 #include <zephyr/net/net_ip.h>
 #include <zephyr/dfu/mcuboot.h>
+#include <zephyr/device.h>
+#include <zephyr/devicetree.h>
+#include <zephyr/drivers/display.h>
 
+#include "ui/ui.h"
 #include "wifi_credentials.h"
+#include "wifi_state.h"
 
 LOG_MODULE_REGISTER(main);
 
 #define APP_VERSION "v0.2.0-mcuboot-ota"
 
-enum wifi_state {
-	APP_WIFI_DOWN,
-	APP_WIFI_CONNECTING,
-	APP_WIFI_ASSOCIATED,	/* L2 link up, waiting for DHCP */
-	APP_WIFI_IPV4,	/* DHCP lease acquired */
-};
-
-static enum wifi_state state = APP_WIFI_DOWN;
+static enum app_wifi_state state = APP_WIFI_DOWN;
 static struct net_mgmt_event_callback wifi_cb;
 static struct net_mgmt_event_callback ipv4_cb;
 
@@ -177,14 +180,15 @@ static int wifi_connect(void)
  * driver implements no .iface_status mgmt op (only scan/connect/
  * disconnect/ap_*), so there is no runtime RSSI/channel query; the
  * state machine below tracks association from the mgmt events and
- * the address from DHCP. */
+ * the address from DHCP. The same state is mirrored to the display
+ * (ui_update_wifi) — one IP read here feeds both.
+ */
 static void log_heartbeat(uint32_t uptime_s)
 {
 	struct net_if *iface = net_if_get_default();
+	char ip[NET_IPV4_ADDR_LEN] = "-";
 
-	switch (state) {
-	case APP_WIFI_IPV4: {
-		char ip[NET_IPV4_ADDR_LEN] = { 0 };
+	if (state == APP_WIFI_IPV4) {
 		struct net_if_ipv4 *ipv4 = iface->config.ip.ipv4;
 
 		for (int i = 0; ipv4 != NULL && i < NET_IF_MAX_IPV4_ADDR; i++) {
@@ -198,27 +202,33 @@ static void log_heartbeat(uint32_t uptime_s)
 		}
 		LOG_INF("heartbeat: %u s (%s) wifi: UP \"%s\" ip %s",
 			uptime_s, APP_VERSION, WIFI_SSID, ip);
-		break;
-	}
-	case APP_WIFI_ASSOCIATED:
-		LOG_INF("heartbeat: %u s (%s) wifi: associated, waiting for DHCP",
-			uptime_s, APP_VERSION);
-		break;
-	case APP_WIFI_CONNECTING:
-		LOG_INF("heartbeat: %u s (%s) wifi: connecting...",
-			uptime_s, APP_VERSION);
-		break;
-	case APP_WIFI_DOWN: {
-		/* not up (yet): try (again) — the shield may have just
-		 * booted its firmware, or the AP may have been absent */
-		LOG_INF("heartbeat: %u s (%s) wifi: DOWN", uptime_s, APP_VERSION);
-		if (wifi_connect() == 0) {
-			state = APP_WIFI_CONNECTING;
+	} else {
+		switch (state) {
+		case APP_WIFI_ASSOCIATED:
+			LOG_INF("heartbeat: %u s (%s) wifi: associated, waiting for DHCP",
+				uptime_s, APP_VERSION);
+			break;
+		case APP_WIFI_CONNECTING:
+			LOG_INF("heartbeat: %u s (%s) wifi: connecting...",
+				uptime_s, APP_VERSION);
+			break;
+		case APP_WIFI_DOWN:
+			/* not up (yet): try (again) — the shield may have just
+			 * booted its firmware, or the AP may have been absent */
+			LOG_INF("heartbeat: %u s (%s) wifi: DOWN", uptime_s, APP_VERSION);
+			if (wifi_connect() == 0) {
+				state = APP_WIFI_CONNECTING;
+			}
+			/* a rejected request stays DOWN — retried next heartbeat */
+			break;
+		default:
+			break;
 		}
-		/* a rejected request stays DOWN — retried next heartbeat */
-		break;
 	}
-	}
+
+	/* Mirror the state to the display (cheap when nothing changed —
+	 * the UI guards every label with strcmp). */
+	ui_update_wifi(state, WIFI_SSID, ip);
 }
 
 int main(void)
@@ -227,6 +237,27 @@ int main(void)
 	 * prints when it happens, so a hang points at the step that hung
 	 * instead of a blank console. */
 	LOG_INF("startup: wifi-ota-zephyr-display boot (%s)", APP_VERSION);
+
+	/* Bring the UI up first (before the wifi dance, which can take
+	 * seconds): the panel then shows DOWN/CONNECTING while it
+	 * happens. LVGL itself is already initialized by the glue's
+	 * APPLICATION-level SYS_INIT (CONFIG_LV_Z_AUTO_INIT); this only
+	 * builds the screen. Blanking off doubles as "backlight on" —
+	 * the LTDC driver gates the panel-enable and backlight GPIOs
+	 * behind it. A display failure must NOT take the OTA chain
+	 * down: log it and carry on (console heartbeat remains the
+	 * regression oracle). */
+	const struct device *display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+
+	if (!device_is_ready(display_dev)) {
+		LOG_ERR("startup: display not ready, running headless");
+	} else if (ui_init("wifi-ota-zephyr-display " APP_VERSION) == 0) {
+		display_blanking_off(display_dev);
+		LOG_INF("startup: ui initialized, display on");
+	} else {
+		LOG_ERR("startup: ui_init failed, running headless");
+	}
+
 	LOG_INF("startup: main entered, registering mgmt callbacks");
 
 	net_mgmt_init_event_callback(&wifi_cb, wifi_event_handler,
