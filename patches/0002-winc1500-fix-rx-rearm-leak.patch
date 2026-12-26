@@ -61,17 +61,21 @@ Needed by the app's CO2 relay fetch (src/co2.c: one TCP request every
 and again before each send — twice per request, forever).
 
 
-Also: handle_socket_msg_recv() now logs and clears rx_armed when the
-recv reply carries an error other than CONN_ABORTED (previously
-swallowed silently). Any such error kills the armed receive — the ASF
-clears bIsRecvPending, so no firmware recv stays pending and incoming
-data is silently lost until the socket layer re-arms. The log line is
-the console window into exactly which error lands there (prime
-suspect: a recv armed while the socket was still CONNECTING, whose
-stale error reply arrives after a later re-arm).
+Also: handle_socket_msg_recv() now handles recv replies that carry
+no buffer (pu8Buffer == NULL, s16BufferSize <= 0). Per ASF docs that
+is the recv arm dying — status 0 means the socket connection CLOSED,
+e.g. the arm the socket layer installs before connecting races the
+connect and the firmware kills it; negative values are errors. The
+dying arm's pkt is still the driver's, so it is unreffed (otherwise
+the tiny rx pool leaks one buffer per dead arm and exhausts), the
+rx_armed flag is cleared, and the status is logged so the dead arm
+is at least visible on the console.
+
+Also: handle_socket_msg_connect() logs ERR only for real failures;
+the routine success path is DBG (upstream logged ERR "error 0").
 ---
 --- a/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 10:40:01.066134254 +0100
-+++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 10:50:27.415188920 +0100
++++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-26 10:58:52.630658855 +0100
 @@ -154,6 +154,14 @@
  	void				*accept_user_data;
  	struct net_pkt			*rx_pkt;
@@ -140,7 +144,25 @@ stale error reply arrives after a later re-arm).
  
  	memset(sd, 0, sizeof(struct socket_data));
  
-@@ -845,6 +879,13 @@
+@@ -822,8 +856,15 @@
+ {
+ 	tstrSocketConnectMsg *strConnMsg = (tstrSocketConnectMsg *)pvMsg;
+ 
+-	LOG_ERR("CONNECT: socket %d error %d",
+-		strConnMsg->sock, strConnMsg->s8Error);
++	/* Upstream logged ERR even on success ("error 0") — keep ERR
++	 * for real failures, DBG for the routine success path.
++	 */
++	if (strConnMsg->s8Error) {
++		LOG_ERR("CONNECT: socket %d error %d",
++			strConnMsg->sock, strConnMsg->s8Error);
++	} else {
++		LOG_DBG("CONNECT: socket %d ok", strConnMsg->sock);
++	}
+ 
+ 	if (!strConnMsg->s8Error) {
+ 		net_context_set_state(sd->context, NET_CONTEXT_CONNECTED);
+@@ -845,6 +886,13 @@
  	tstrSocketRecvMsg *pstrRx = (tstrSocketRecvMsg *)pvMsg;
  
  	if ((pstrRx->pu8Buffer != NULL) && (pstrRx->s16BufferSize > 0)) {
@@ -154,7 +176,7 @@ stale error reply arrives after a later re-arm).
  		net_buf_add(sd->pkt_buf, pstrRx->s16BufferSize);
  		net_pkt_cursor_init(sd->rx_pkt);
  
-@@ -876,11 +917,26 @@
+@@ -876,11 +924,32 @@
  			}
  	} else if (pstrRx->pu8Buffer == NULL) {
  		if (pstrRx->s16BufferSize == SOCK_ERR_CONN_ABORTED) {
@@ -168,16 +190,22 @@ stale error reply arrives after a later re-arm).
  			net_pkt_unref(sd->rx_pkt);
  			return false;
  		}
-+		/* Any other recv error KILLS the armed receive: the ASF
-+		 * cleared bIsRecvPending, so no firmware recv is pending
-+		 * anymore and incoming data is lost until the socket
-+		 * layer re-arms. That is the hole a stale error reply
-+		 * (e.g. for a recv armed while the socket was still
-+		 * CONNECTING) falls into — say it on the console so the
-+		 * silent data loss is at least visible. */
-+		LOG_WRN("recv died: socket %d error %d", sock,
++		/* Any other recv reply with no buffer KILLS the armed
++		 * receive: the ASF cleared bIsRecvPending, so no
++		 * firmware recv stays pending and incoming data is lost
++		 * until the socket layer re-arms. s16BufferSize <= 0
++		 * carries the reason per ASF docs (0 = socket connection
++		 * CLOSED — e.g. the arm racing a connect on a not-yet-
++		 * connected socket; <0 = error). The dying arm's pkt is
++		 * still the driver's: unref it so the tiny rx pool
++		 * doesn't leak a buffer per dead arm.
++		 */
++		LOG_WRN("recv died: socket %d status %d", sock,
 +			pstrRx->s16BufferSize);
 +		sd->rx_armed = false;
++		net_pkt_unref(sd->rx_pkt);
++		sd->rx_pkt = NULL;
++		sd->pkt_buf = NULL;
  	}
  	return true;
  }
