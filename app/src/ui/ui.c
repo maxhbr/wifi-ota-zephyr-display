@@ -7,6 +7,8 @@
  *   State   DOWN/CONNECTING/ASSOC/UP       ...until DHCP makes it green
  *   SSID    QS3j
  *   IP      192.168.1.76
+ *   CO2     661 ppm                       <- relay reading, colored by
+ *                                          the relay's own thresholds
  *
  * Design notes for future iterations: this is the board's core UI —
  * anything the app later shows over WiFi lands in this module, as
@@ -46,6 +48,7 @@ static struct {
 	struct ui_row state;
 	struct ui_row ssid;
 	struct ui_row ip;
+	struct ui_row co2;
 } ui;
 
 /* LVGL palette colors are compile-time constants (lv_palette_main),
@@ -57,6 +60,26 @@ static lv_color_t ui_color_up(void)
 
 static lv_color_t ui_color_down(void)
 {
+	return lv_palette_main(LV_PALETTE_RED);
+}
+
+/* CO2 value color, using the relay's own thresholds (same table as
+ * the sibling's README): <1000 fine, 1000-1399 poor (LUEFTEN),
+ * >=1400 bad. The lower bands share green — one row must stay a
+ * row, not a traffic light; the exact ppm is the detail read.
+ * A stale or never-fetched reading is plain white: the value may
+ * be minutes old, so it must not look authoritative. */
+static lv_color_t ui_color_co2(int ppm)
+{
+	if (ppm < 0) {
+		return lv_color_white();
+	}
+	if (ppm < 1000) {
+		return lv_palette_main(LV_PALETTE_GREEN);
+	}
+	if (ppm < 1400) {
+		return lv_palette_main(LV_PALETTE_AMBER);
+	}
 	return lv_palette_main(LV_PALETTE_RED);
 }
 
@@ -111,10 +134,10 @@ int ui_init(const char *title)
 	lv_label_set_text(ui.status, "WiFi: DOWN");
 	lv_obj_set_style_text_color(ui.status, ui_color_down(), 0);
 
-	/* Three rows (State / SSID / IP), name at the left edge and
+	/* Four rows (State / SSID / IP / CO2), name at the left edge and
 	 * value in a second column so they line up. */
-	struct ui_row *rows[] = { &ui.state, &ui.ssid, &ui.ip };
-	static const char *const names[] = { "State", "SSID", "IP" };
+	struct ui_row *rows[] = { &ui.state, &ui.ssid, &ui.ip, &ui.co2 };
+	static const char *const names[] = { "State", "SSID", "IP", "CO2" };
 
 	for (size_t i = 0; i < ARRAY_SIZE(rows); i++) {
 		lv_obj_t *name = lv_label_create(ui.screen);
@@ -156,5 +179,35 @@ void ui_update_wifi(enum app_wifi_state state, const char *ssid,
 	ui_row_set(&ui.state, state_str(state));
 	ui_row_set(&ui.ssid, ssid);
 	ui_row_set(&ui.ip, ip);
+	lvgl_unlock();
+}
+
+void ui_update_co2(int ppm, bool stale)
+{
+	/* No screen (display missing or ui_init failed) → nothing to
+	 * update: main can call this unconditionally. */
+	if (ui.screen == NULL) {
+		return;
+	}
+
+	char text[UI_ROW_TEXT_MAX];
+
+	if (ppm < 0) {
+		/* no successful fetch yet */
+		strncpy(text, "--", sizeof(text));
+	} else {
+		snprintf(text, sizeof(text), "%d ppm%s", ppm,
+			 stale ? " (stale)" : "");
+	}
+
+	/* Same pattern as the wifi rows: touch the label only when
+	 * the text or color actually changed. */
+	lvgl_lock();
+	if (ui_row_set(&ui.co2, text)) {
+		lv_obj_set_style_text_color(ui.co2.label,
+					    stale ? lv_color_white()
+						  : ui_color_co2(ppm),
+					    0);
+	}
 	lvgl_unlock();
 }

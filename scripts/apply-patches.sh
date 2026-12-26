@@ -19,6 +19,14 @@
 #     ASF UDP socket IDs 7..10. Without this, zsock_recvfrom() fails
 #     with ENOTSUP and mcumgr-over-UDP (smp_udp) cannot work
 #     (milestone 3, see NEW_PROJECT_-_…-OTA.md "Milestone 3 status").
+#   0002-winc1500-fix-rx-rearm-leak.patch
+#     drivers/wifi/winc1500/wifi_winc1500.c — the driver's receive
+#     path is not re-armable: every arm (a TCP client's connect and
+#     EVERY send re-arm through the socket layer) allocates a fresh rx
+#     pkt + driver-pool buffer and leaks the previous one until the
+#     tiny winc1500_rx_pool exhausts; close() double-unrefs a
+#     delivered pkt. Without this, any TCP fetch through the offload
+#     (e.g. the app's CO2 HTTP client) fails with ENOMEM.
 set -euo pipefail
 
 # Repo root: parent of scripts/ (works from a store path as a nix app

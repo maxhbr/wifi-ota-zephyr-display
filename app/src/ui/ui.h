@@ -17,6 +17,8 @@
 #ifndef APP_UI_H_
 #define APP_UI_H_
 
+#include <stdbool.h>
+
 #include "wifi_state.h"
 
 /* Longest text stored in one UI row (label text copy + status line).
@@ -51,5 +53,23 @@ int ui_init(const char *title);
  */
 void ui_update_wifi(enum app_wifi_state state, const char *ssid,
 		    const char *ip);
+
+/**
+ * @brief Push the latest CO2 reading to its row on the screen.
+ *
+ * Called from the heartbeat with the co2 module's snapshot — once
+ * per beat is cheap: the row is guarded by strcmp like the wifi
+ * rows, and the color only moves with the text.
+ *
+ * Never silently lies: a failed fetch keeps the last value and the
+ * caller passes stale=true, which appends " (stale)" and drops the
+ * threshold color for plain white (the value may be minutes old).
+ *
+ * @param ppm last good reading from the relay, or negative when no
+ *            fetch has ever succeeded (the row shows "--")
+ * @param stale the reading is not fresh (fetch failed or the relay
+ *              flagged its cached value stale)
+ */
+void ui_update_co2(int ppm, bool stale);
 
 #endif /* APP_UI_H_ */
