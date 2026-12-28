@@ -1,0 +1,135 @@
+From: sandbox-agent <agent@localhost>
+Date: Sat, 28 Nov 2026 10:10:00 +0100
+Subject: [PATCH] wifi: winc1500: keep a rolling chip recv armed on
+ delivery
+
+Upstream gap #4 in the winc1500 offload receive path, found by the
+notification-display bench (M7.2): a 261120-byte HTTP POST to the
+board's TCP server stalled at exactly ~61 KB — the sender's window
+filled because the firmware had no pending recv to deliver into and
+closed its TCP window.
+
+Root cause: the Zephyr socket layer treats net_context_recv() as
+"install callback once" — it re-arms before every SEND (race
+avoidance in zsock_sendto_ctx) but never after a DELIVERY.
+zsock_recv_stream() only dequeues pkts from recv_q. For the offload
+that means: one armed buffer at accept/connect time, consumed by the
+first delivery, and never re-armed while the app keeps reading —
+exactly the usage of a socket server (curl pumping a large body,
+board draining it).
+
+Fix: the driver re-arms the chip receive after every delivered
+buffer while the socket layer's recv callback is still installed —
+the same rolling pattern every ASF application uses (the app calls
+recv again from its callback), but inside the driver because the
+socket layer's semantics are install-once. The delivered pkt
+belongs to the socket layer (rx_armed cleared before hand-off, see
+patch 0002), so prepare_pkt() allocates the fresh arm without
+double-freeing. A refused re-arm (chip socket gone) releases the
+arm and lets the next socket-layer recv/send re-arm retry.
+
+The arm call itself is factored into winc_arm_chip_recv() so
+winc1500_recv() and the rolling re-arm share one code path (UDP
+sockets keep arming recvfrom() so replies carry the peer address).
+
+Bench evidence (M7.2 image, live): with this patch the full
+261120-byte /img POST drains to 200; without it, the transfer
+stalls at ~61 KB and times out.
+---
+--- a/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-28 10:07:56.408285437 +0100
++++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-28 10:07:56.346090780 +0100
+@@ -603,6 +603,31 @@
+  * This function is called when user wants to receive data from peer
+  * host.
+  */
++/* Arm (or re-arm) the chip-side receive on an armed rx pkt. The
++ * caller guarantees sd->rx_pkt/pkt_buf are freshly armed by
++ * prepare_pkt(). UDP sockets arm recvfrom() so the reply carries
++ * the peer address; TCP sockets arm recv().
++ */
++static int winc_arm_chip_recv(struct socket_data *sd, SOCKET socket,
++			      int32_t timeout)
++{
++	int ret;
++	struct net_context *context = sd->context;
++
++	if (net_context_get_proto(context) == IPPROTO_UDP) {
++		ret = winc1500_socket_recvfrom(socket,
++					       sd->pkt_buf->data,
++					       CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE,
++					       timeout);
++	} else {
++		ret = winc1500_socket_recv(socket,
++					   sd->pkt_buf->data,
++					   CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE,
++					   timeout);
++	}
++	return ret;
++}
++
+ static int winc1500_recv(struct net_context *context,
+ 			 net_context_recv_cb_t cb,
+ 			 int32_t timeout,
+@@ -652,16 +677,8 @@
+ 	 * into the rx pkt). TCP keeps recv(): a connected stream socket
+ 	 * has a known peer and no per-datagram source to report.
+ 	 */
+-	if (net_context_get_proto(context) == IPPROTO_UDP) {
+-		ret = winc1500_socket_recvfrom(socket,
+-				       w1500_data.socket_data[socket].pkt_buf->data,
+-				       CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE,
+-				       timeout);
+-	} else {
+-		ret = winc1500_socket_recv(socket,
+-				   w1500_data.socket_data[socket].pkt_buf->data,
+-				   CONFIG_WIFI_WINC1500_MAX_PACKET_SIZE, timeout);
+-	}
++	ret = winc_arm_chip_recv(&w1500_data.socket_data[socket], socket,
++				 timeout);
+ 	LOG_DBG("arm recv: socket %d cb %p -> %d", socket, cb, ret);
+ 	if (ret) {
+ 		LOG_ERR("recv error %d %s!",
+@@ -943,7 +960,43 @@
+ 				    NULL, NULL,
+ 				    0,
+ 				    sd->recv_user_data);
++		}
++
++		/* ROLLING RE-ARM (upstream gap #4, found by the M7.2
++		 * bench: a 261120-byte HTTP POST stalled at 61 KB).
++		 * The socket layer never re-arms an offload receive:
++		 * zsock_recv_stream() only dequeues pkts, and the only
++		 * net_context_recv() calls are install-time (accept/
++		 * bind/connect) and send-time (before every send).
++		 * Without a pending chip recv the firmware's TCP window
++		 * closes and the peer stalls. So after every delivery,
++		 * keep one recv armed while the socket layer's callback
++		 * stays installed — mirroring the ASF's app pattern
++		 * (the app calls recv again in its callback), but inside
++		 * the driver because the socket layer's semantics are
++		 * "install callback once".
++		 *
++		 * prepare_pkt() allocates the fresh rx pkt; the delivered
++		 * pkt belongs to the socket layer now (rx_armed already
++		 * cleared above), so nothing double-frees here.
++		 */
++		if (sd->recv_cb && sd->context != NULL &&
++		    net_context_get_state(sd->context) == NET_CONTEXT_CONNECTED &&
++		    prepare_pkt(sd) == 0) {
++			if (winc_arm_chip_recv(sd, sock, 0) != 0) {
++				/* The chip refused (e.g. its socket table
++				 * entry is gone). Release the arm; the
++				 * next socket-layer recv/send re-arm
++				 * retries. */
++				LOG_WRN("re-arm recv failed: socket %d", sock);
++				sd->rx_armed = false;
++				net_pkt_unref(sd->rx_pkt);
++				sd->rx_pkt = NULL;
++				sd->pkt_buf = NULL;
++			} else {
++				LOG_DBG("re-arm recv: socket %d", sock);
+ 			}
++		}
+ 	} else if (pstrRx->pu8Buffer == NULL) {
+ 		if (pstrRx->s16BufferSize == SOCK_ERR_CONN_ABORTED) {
+ 			/* The armed receive dies with the connection;
