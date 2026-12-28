@@ -67,4 +67,19 @@ void ui_update_wifi(enum app_wifi_state state, const char *ssid,
  */
 void ui_notify_message(const char *text);
 
+/**
+ * @brief Show the last drained /img body fullscreen, above both
+ * pages.
+ *
+ * Called by the notification server thread after a POST /img body
+ * (exactly IMG_BYTES of RGB565) has fully drained into img_buf.
+ * Builds the overlay lazily on the first call; later calls just
+ * repaint it. The overlay stays foreground until:
+ *   - its x is touched (reveals whichever page is current), or
+ *   - the next /msg arrives (flips to the messages page).
+ *
+ * Thread-safe like ui_notify_message (lvgl_lock internally).
+ */
+void ui_notify_image(void);
+
 #endif /* APP_UI_H_ */

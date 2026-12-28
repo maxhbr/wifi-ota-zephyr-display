@@ -46,6 +46,7 @@
 #include <lvgl.h>
 #include <lvgl_zephyr.h>
 
+#include "img_buf.h"
 #include "ui.h"
 #include "wifi_state.h"
 
@@ -70,6 +71,11 @@ static struct {
 	lv_obj_t *msg_header; /* "QS3j 192.168.1.76" compact strip */
 	lv_obj_t *msg_list;   /* scrollable flex column of bubbles */
 	uint16_t bubble_count;
+	/* fullscreen image overlay (milestone 7.4) */
+	lv_obj_t *img_page;   /* created lazily on the first /img */
+	lv_obj_t *img_widget; /* the lv_image showing img_buf */
+	/* which page is under the (hidden) overlay right now */
+	lv_obj_t *page_current;
 } ui;
 
 /* Cap so a chatty sender cannot exhaust the LVGL heap: past this,
@@ -128,6 +134,22 @@ static void ui_show_page(lv_obj_t *page)
 	lv_obj_add_flag(status ? ui.messages_page : ui.status_page,
 			LV_OBJ_FLAG_HIDDEN);
 	lv_obj_clear_flag(page, LV_OBJ_FLAG_HIDDEN);
+	ui.page_current = page;
+}
+
+/* Fullscreen image overlay semantics (milestone 7.4):
+ * - a POST /img paints img_buf over BOTH pages and stays there
+ *   (the sender decides what is urgent enough to hog the panel)
+ * - its x (and only its x) drops the overlay, revealing whichever
+ *   page is current underneath
+ * - the next /msg hides the overlay AND flips to the messages
+ *   page — a chat bubble outranks a stale image; the next /img
+ *   repaints and re-shows the overlay. */
+static void img_x_cb(lv_event_t *e)
+{
+	lv_obj_t *img_page = lv_event_get_user_data(e);
+
+	lv_obj_add_flag(img_page, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* "x" clicked on a bubble: drop it. When that was the last one,
@@ -291,8 +313,93 @@ void ui_notify_message(const char *text)
 
 	ui_show_page(ui.messages_page);
 
+	/* a chat bubble outranks a stale image: drop the overlay
+	 * (if any) along with switching to the messages page */
+	if (ui.img_page != NULL) {
+		lv_obj_add_flag(ui.img_page, LV_OBJ_FLAG_HIDDEN);
+	}
+
 	/* bring the fresh bubble into view (bottom of the column) */
 	lv_obj_scroll_to_view(bubble, LV_ANIM_OFF);
+
+out:
+	lvgl_unlock();
+}
+
+/* The static image descriptor wrapping the SDRAM2 buffer. Built
+ * once; the header matches the /img contract (RGB565, 480x272,
+ * stride = one full row of bytes). */
+static lv_image_dsc_t img_dsc = {
+	.header = {
+		.magic = LV_IMAGE_HEADER_MAGIC,
+		.cf = LV_COLOR_FORMAT_RGB565,
+		.flags = 0,
+		.w = IMG_W,
+		.h = IMG_H,
+		.stride = IMG_W * 2,
+	},
+	.data_size = IMG_BYTES,
+	.data = NULL, /* img_buf_get(), set on first use */
+};
+
+void ui_notify_image(void)
+{
+	/* No screen (display missing or ui_init failed) → nothing to
+	 * show; the server logs the upload either way. */
+	if (ui.screen == NULL) {
+		return;
+	}
+
+	lvgl_lock();
+
+	/* first /img: build the overlay once */
+	if (ui.img_page == NULL) {
+		ui.img_page = lv_obj_create(ui.screen);
+		if (ui.img_page == NULL) {
+			LOG_WRN("image overlay alloc failed");
+			goto out;
+		}
+		lv_obj_set_size(ui.img_page, 480, 272);
+		lv_obj_center(ui.img_page);
+		lv_obj_clear_flag(ui.img_page, LV_OBJ_FLAG_SCROLLABLE);
+
+		ui.img_widget = lv_image_create(ui.img_page);
+		if (ui.img_widget == NULL) {
+			lv_obj_delete(ui.img_page);
+			ui.img_page = NULL;
+			LOG_WRN("image widget alloc failed");
+			goto out;
+		}
+		lv_obj_set_size(ui.img_widget, 480, 272);
+		lv_obj_center(ui.img_widget);
+
+		/* the x button: created AFTER the image so it z-orders
+		 * on top; pinned to the overlay's top-right corner */
+		lv_obj_t *x = lv_button_create(ui.img_page);
+		if (x == NULL) {
+			LOG_WRN("overlay x alloc failed — no way out");
+		} else {
+			lv_obj_set_pos(x, 480 - 56, 8);
+			lv_obj_set_size(x, 48, 36);
+			lv_obj_add_event_cb(x, img_x_cb, LV_EVENT_CLICKED,
+					    ui.img_page);
+			lv_obj_t *x_label = lv_label_create(x);
+			if (x_label != NULL) {
+				lv_label_set_text(x_label, "x");
+				lv_obj_center(x_label);
+			}
+		}
+	}
+
+	/* point the widget at the freshly drained SDRAM buffer */
+	if (img_dsc.data == NULL) {
+		img_dsc.data = img_buf_get();
+	}
+	lv_image_set_src(ui.img_widget, &img_dsc);
+
+	/* paint + raise: the overlay covers whichever page is current */
+	lv_obj_clear_flag(ui.img_page, LV_OBJ_FLAG_HIDDEN);
+	lv_obj_move_to_index(ui.img_page, -1);
 
 out:
 	lvgl_unlock();

@@ -38,6 +38,7 @@
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/socket.h>
 
+#include "img_buf.h"
 #include "ui/ui.h"
 
 LOG_MODULE_REGISTER(notify_server);
@@ -196,6 +197,22 @@ static int drain_body(int client, size_t len)
 	return 0;
 }
 
+/* Same, but the drained bytes land in the caller's buffer (the
+ * /img SDRAM target) instead of the bit bucket. */
+static int drain_into(int client, uint8_t *dest, size_t len)
+{
+	while (len > 0) {
+		ssize_t n = zsock_recv(client, dest, len, 0);
+
+		if (n <= 0) {
+			return -1;
+		}
+		dest += n;
+		len -= n;
+	}
+	return 0;
+}
+
 static void handle_msg(int client, struct http_req *req,
 		       const char *body, size_t body_len)
 {
@@ -220,10 +237,9 @@ static void handle_msg(int client, struct http_req *req,
 static void handle_img(int client, struct http_req *req,
 		       const char *body, size_t body_len)
 {
-	/* 7.2: contract check + drain; the SDRAM buffer + display is 7.4.
-	 * The declared body is consumed either way — answering 413 with
-	 * the sender still pumping would RST mid-send (curl shows a
-	 * broken pipe instead of the status code). */
+	/* 7.2 contract check: the declared body is consumed either
+	 * way — answering 413 with the sender still pumping would RST
+	 * mid-send (curl shows a broken pipe instead of the code). */
 	if (req->content_length != IMG_LEN) {
 		LOG_WRN("/img: content-length %ld != %d",
 			req->content_length, IMG_LEN);
@@ -234,17 +250,23 @@ static void handle_img(int client, struct http_req *req,
 		respond(client, 413, "Payload Too Large", "exact 261120 bytes\n");
 		return;
 	}
-	if (body_len > IMG_LEN) {
-		/* sender declared IMG_LEN but pushed more — the surplus
-		 * is garbage; answer anyway (the declared body arrived) */
-		LOG_WRN("/img: %zu B surplus ignored", body_len - IMG_LEN);
-	} else if (drain_body(client, IMG_LEN - body_len) < 0) {
+
+	/* 7.4: the body drains straight into the SDRAM2 buffer the
+	 * lv_image will point at. The first chunk rides in the header
+	 * read's tail (the header buffer's leftover bytes); the rest
+	 * streams in 512 B pieces. */
+	uint8_t *img = img_buf_get();
+	size_t have = MIN(body_len, (size_t)IMG_LEN);
+
+	memcpy(img, body, have);
+	if (drain_into(client, img + have, IMG_LEN - have) < 0) {
 		LOG_WRN("/img: body short read: %d", -errno);
 		respond(client, 400, "Bad Request", "short body\n");
 		return;
 	}
-	LOG_INF("/img: %d B accepted (display wiring is milestone 7.4)",
-		IMG_LEN);
+
+	LOG_INF("/img: %d B accepted", IMG_LEN);
+	ui_notify_image();
 	respond(client, 200, "OK", "ok\n");
 }
 
