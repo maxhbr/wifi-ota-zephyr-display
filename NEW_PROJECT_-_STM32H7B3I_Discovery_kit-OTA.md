@@ -411,6 +411,41 @@ client + SMP's UDP socket fits, but the accept loop must close
 aggressively (the ASF allocator never reuses low ids while higher
 ones are free).
 
+### Milestone 7 status (through 7.5)
+
+7.1, 7.2 DONE and live-verified over OTA (commit eb9b905, c8b64af):
+listen/accept/recv through the offload works — the first inbound
+TCP on this bench. The large-body drain needed two driver-level
+fixes, both in the patch series:
+
+- patch 0003 (commit 21b8cfb): a rolling chip recv re-arm after
+  every delivery — the Zephyr socket layer never re-arms offload
+  receives (install-once semantics), so a 261120 B POST stalled
+  after the first window.
+- patch 0003 v2 (commit 111bfcf): the re-arm could not allocate
+  when the rx pool was momentarily exhausted by the delivery still
+  queued (BUF_CTR=3 leaves zero slack) — nothing ever retried, and
+  the chip window stayed closed forever. The stall moved to
+  exactly 64 KB (the WINC's TCP window). Fix: a deferred-retry
+  sweep in the driver's event thread (needs_rearm + re-attempt
+  every 1 ms tick). With it the full-size POST drains end-to-end:
+  three consecutive 261120 B /img uploads, all codes, SMP green.
+
+BUF_CTR 2 -> 3 (commit 3d27873): steady state is 3 arms — SMP's
+permanent recv, the socket's rolling arm, one queued delivery.
+
+7.3 (commit 514851a) + 7.4 (f39923d) + 7.5 (901e8af) implemented,
+BENCH-BLOCKED: the first live /msg wedged the board running the
+16 KB LVGL heap build — bubble creation exhausted the pool,
+LVGL's malloc assert aborted the LVGL workqueue (the SYSTEM
+workqueue, CONFIG_LV_Z_RUN_LVGL_ON_WORKQUEUE) with lvgl_lock held,
+and every UI caller deadlocked; even SMP went dark. The fix is
+committed (27656d7: heap 48 KB + fail-soft bubble creation) but
+cannot ride OTA up — the wedged image takes neither upload nor
+reset. The board needs a host-side power-cycle (or `just flash`
+to reflash slot0 directly) before 7.3-7.5 can be live-verified
+and 7.6 (v0.3.0 closing round-trip) can run.
+
 ## Repo bootstrap (mirror the zephyr-gps-tracker bench)
 
 Proven workflow to copy: west workspace at the repo root
