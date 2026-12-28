@@ -236,20 +236,29 @@ void ui_notify_message(const char *text)
 
 	lvgl_lock();
 
-	/* trim at the cap: drop the OLDEST bubble (first child) */
-	while (ui.bubble_count >= UI_MSG_MAX) {
-		lv_obj_delete(lv_obj_get_child(ui.msg_list, 0));
-		ui.bubble_count--;
-	}
-
-	/* bubble: a flat container holding the text and its x button */
+	/* Fail soft: a widget create returning NULL (heap exhausted)
+	 * must degrade to "no new bubble", never crash the caller — the
+	 * notification server thread holds the HTTP connection open,
+	 * and LVGL's own assert on malloc failure aborts the LVGL
+	 * workqueue WITH lvgl_lock held, wedging every future caller
+	 * (observed live in the M7.3 bench). Check each create, unwind
+	 * the partial bubble, and carry on with what exists. */
 	lv_obj_t *bubble = lv_obj_create(ui.msg_list);
+
+	if (bubble == NULL) {
+		goto out;
+	}
 	lv_obj_set_width(bubble, 464);
 	lv_obj_set_height(bubble, LV_SIZE_CONTENT);
 	lv_obj_set_style_pad_all(bubble, 8, 0);
 	lv_obj_clear_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
 
 	lv_obj_t *label = lv_label_create(bubble);
+
+	if (label == NULL) {
+		lv_obj_delete(bubble);
+		goto out;
+	}
 	lv_obj_set_pos(label, 0, 0);
 	lv_label_set_text(label, text);
 	lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
@@ -257,19 +266,35 @@ void ui_notify_message(const char *text)
 
 	/* the x: small button in the bubble's top-right corner */
 	lv_obj_t *x = lv_button_create(bubble);
-	lv_obj_set_pos(x, 424, 0);
-	lv_obj_set_size(x, 40, 32);
-	lv_obj_add_event_cb(x, bubble_x_cb, LV_EVENT_CLICKED, bubble);
-	lv_obj_t *x_label = lv_label_create(x);
-	lv_label_set_text(x_label, "x");
-	lv_obj_center(x_label);
 
+	if (x == NULL) {
+		/* a bubble without an x is still a valid message */
+		LOG_WRN("x button alloc failed — bubble without drop");
+	} else {
+		lv_obj_set_pos(x, 424, 0);
+		lv_obj_set_size(x, 40, 32);
+		lv_obj_add_event_cb(x, bubble_x_cb, LV_EVENT_CLICKED, bubble);
+		lv_obj_t *x_label = lv_label_create(x);
+
+		if (x_label != NULL) {
+			lv_label_set_text(x_label, "x");
+			lv_obj_center(x_label);
+		}
+	}
+
+	/* trim at the cap AFTER adding: drop the OLDEST bubble */
+	while (ui.bubble_count >= UI_MSG_MAX) {
+		lv_obj_delete(lv_obj_get_child(ui.msg_list, 0));
+		ui.bubble_count--;
+	}
 	ui.bubble_count++;
+
 	ui_show_page(ui.messages_page);
 
 	/* bring the fresh bubble into view (bottom of the column) */
 	lv_obj_scroll_to_view(bubble, LV_ANIM_OFF);
 
+out:
 	lvgl_unlock();
 }
 
