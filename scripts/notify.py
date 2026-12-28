@@ -3,8 +3,8 @@
 
 Two endpoints, one tool:
 
-    scripts/notify.py msg <ip> <text...>     chat bubble on the messages page
-    scripts/notify.py img <ip> <image-file>  fullscreen image (any Pillow format)
+    scripts/notify.py msg <ip> [options] <text...>     chat bubble
+    scripts/notify.py img <ip> [options] <image-file>  fullscreen image
 
 The msg text is sent verbatim (trailing whitespace trimmed); the
 board caps it at 512 bytes and answers 413 beyond that. The image
@@ -14,19 +14,31 @@ untouched, anything else is scaled (aspect-preserving, black bars).
 The conversion needs Pillow; anything it opens works (PNG, JPEG,
 BMP, GIF first frame...).
 
+Options:
+  -t, --timeout SECONDS   auto-dismiss after SECONDS (behaves like
+                           pressing the notification's x). Default:
+                           no timeout (persists). Sent as the
+                           `Timeout:` header; the board also accepts
+                           `?timeout=N` on the URL directly.
+
 Exit code 0 + "ok" only when the board answered 200.
 """
 
+import argparse
 import sys
 import urllib.request
 
 IMG_W, IMG_H = 480, 272
 
 
-def send_msg(ip: str, text: str) -> int:
+def send_msg(ip: str, text: str, timeout_s) -> int:
     data = text.strip().encode()
+    headers = {}
+    if timeout_s is not None:
+        headers["Timeout"] = str(timeout_s)
     req = urllib.request.Request(
-        f"http://{ip}:8080/msg", data=data, method="POST")
+        f"http://{ip}:8080/msg", data=data, method="POST",
+        headers=headers)
     with urllib.request.urlopen(req, timeout=30) as r:
         print(f"{r.status} {r.read().decode().strip()}")
         return 0 if r.status == 200 else 1
@@ -61,30 +73,43 @@ def convert(path: str) -> bytes:
     return bytes(out)
 
 
-def send_img(ip: str, path: str) -> int:
+def send_img(ip: str, path: str, timeout_s) -> int:
     data = convert(path)
     assert len(data) == IMG_W * IMG_H * 2, f"bad payload size {len(data)}"
+    headers = {}
+    if timeout_s is not None:
+        headers["Timeout"] = str(timeout_s)
     req = urllib.request.Request(
-        f"http://{ip}:8080/img", data=data, method="POST")
+        f"http://{ip}:8080/img", data=data, method="POST",
+        headers=headers)
     with urllib.request.urlopen(req, timeout=60) as r:
         print(f"{r.status} {r.read().decode().strip()}")
         return 0 if r.status == 200 else 1
 
 
 def main() -> int:
-    if len(sys.argv) < 3 or sys.argv[1] not in ("msg", "img"):
-        print(__doc__.strip(), file=sys.stderr)
+    ap = argparse.ArgumentParser(
+        prog="notify.py", description=__doc__.strip(),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("kind", choices=["msg", "img"])
+    ap.add_argument("ip")
+    ap.add_argument("payload", nargs="+",
+                    help="text words (msg) or image file (img)")
+    ap.add_argument("-t", "--timeout", type=int, default=None,
+                    metavar="SECONDS",
+                    help="auto-dismiss after N seconds, like the x")
+    args = ap.parse_args()
+
+    if args.timeout is not None and not 0 <= args.timeout <= 86400:
+        print("timeout must be 0..86400 s", file=sys.stderr)
         return 2
-    kind, ip = sys.argv[1], sys.argv[2]
-    if kind == "msg":
-        if len(sys.argv) < 4:
-            print("msg needs text", file=sys.stderr)
-            return 2
-        return send_msg(ip, " ".join(sys.argv[3:]))
-    if len(sys.argv) < 4:
-        print("img needs a file", file=sys.stderr)
+
+    if args.kind == "msg":
+        return send_msg(args.ip, " ".join(args.payload), args.timeout)
+    if len(args.payload) != 1:
+        print("img takes exactly one file", file=sys.stderr)
         return 2
-    return send_img(ip, sys.argv[3])
+    return send_img(args.ip, args.payload[0], args.timeout)
 
 
 if __name__ == "__main__":

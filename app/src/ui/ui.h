@@ -64,8 +64,11 @@ void ui_update_wifi(enum app_wifi_state state, const char *ssid,
  * bubble (its x) returns to the status page.
  *
  * @param text the message text (server already bounded it)
+ * @param timeout_s lifetime in seconds; <0 or 0 = persists until
+ *        dropped with x (the default), >0 = vanishes on its own
+ *        exactly as if x was pressed after that long
  */
-void ui_notify_message(const char *text);
+void ui_notify_message(const char *text, long timeout_s);
 
 /**
  * @brief Show the last drained /img body fullscreen, above both
@@ -75,11 +78,15 @@ void ui_notify_message(const char *text);
  * (exactly IMG_BYTES of RGB565) has fully drained into img_buf.
  * Builds the overlay lazily on the first call; later calls just
  * repaint it. The overlay stays foreground until:
- *   - its x is touched (reveals whichever page is current), or
- *   - the next /msg arrives (flips to the messages page).
+ *   - its x is touched (reveals whichever page is current),
+ *   - the next /msg arrives (flips to the messages page), or
+ *   - its lifetime elapses (see timeout_s).
+ *
+ * @param timeout_s lifetime in seconds; <0 or 0 = stays until
+ *        dropped (the default), >0 = behaves like x after that long
  *
  * Thread-safe like ui_notify_message (lvgl_lock internally).
  */
-void ui_notify_image(void);
+void ui_notify_image(long timeout_s);
 
 #endif /* APP_UI_H_ */

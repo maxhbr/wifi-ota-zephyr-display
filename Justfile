@@ -129,6 +129,7 @@ run *args: build
 # Push a chat bubble to the board (POST /msg). The board's IP is
 # the DHCP lease; find it on the status page or in the boot log.
 #   just notify-msg 192.168.1.76 hello display
+#   just notify-msg 192.168.1.76 -t 30 vanishes after 30 s
 notify-msg ip *text:
     python3 scripts/notify.py msg {{ ip }} {{ text }}
 
@@ -136,7 +137,8 @@ notify-msg ip *text:
 # 480x272 by the script — Pillow opens anything). Stays on the
 # panel until the next /img, a /msg, or its x button.
 #   just notify-img 192.168.1.76 photo.jpg
-notify-img ip path:
+#   just notify-img 192.168.1.76 -t 10 photo.jpg
+notify-img ip *path:
     python3 scripts/notify.py img {{ ip }} {{ path }}
 
 # Dump the signed app image header/TLVs (version, signature) —

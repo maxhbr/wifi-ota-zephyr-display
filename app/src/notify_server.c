@@ -61,9 +61,15 @@ LOG_MODULE_REGISTER(notify_server);
 /* One request's parse result. */
 struct http_req {
 	char method[8];
-	char path[64];
-	long content_length; /* -1 = absent */
+	char path[64];		/* query string stripped */
+	long content_length;	/* -1 = absent */
+	long timeout_s;		/* -1 = absent; 0 = persist */
 };
+
+/* Upper bound on a requested lifetime: a chatty sender can ask
+ * for at most a day; beyond that use 400 (catches strtol abuse on
+ * garbage like "99999999999999999999" and keeps the UI honest). */
+#define TIMEOUT_MAX_S 86400
 
 /* Minimal helpers: no libc strstr chains over untrusted input, the
  * parser below walks the buffer with explicit lengths instead. */
@@ -126,6 +132,15 @@ static int parse_request(struct http_req *req, const char *hdr)
 	memcpy(req->path, path, sp - path);
 	req->path[sp - path] = '\0';
 	req->content_length = -1;
+	req->timeout_s = -1;
+
+	/* query string: "?timeout=N" (parsed below; the path used
+	 * for routing must not carry it) */
+	char *q = strchr(req->path, '?');
+
+	if (q != NULL) {
+		*q = '\0';
+	}
 
 	/* Content-Length: value (case-insensitive token, one header
 	 * per line, \r\n-terminated). Walk lines, compare with the
@@ -135,17 +150,26 @@ static int parse_request(struct http_req *req, const char *hdr)
 	const char *line = strstr(hdr, "\r\n");
 
 	if (line == NULL) {
-		return 0; /* request line only, no headers */
+		goto query; /* request line only, no headers */
 	}
 	line += 2;
 	while (line < hdr + HDR_BUF_LEN && *line != '\0') {
-		static const char key[] = "Content-Length";
-		const size_t klen = sizeof(key) - 1;
+		static const char key_len[] = "Content-Length";
+		static const char key_tmo[] = "Timeout";
+		const size_t llen = sizeof(key_len) - 1;
+		const size_t tlen = sizeof(key_tmo) - 1;
 
-		if (strncasecmp(line, key, klen) == 0 && line[klen] == ':') {
+		/* headers are unordered — no break on first hit,
+		 * scan every line for both keys (last one wins) */
+		if (strncasecmp(line, key_len, llen) == 0 &&
+		    line[llen] == ':') {
 			req->content_length =
-				strtol(line + klen + 1, NULL, 10);
-			break;
+				strtol(line + llen + 1, NULL, 10);
+		}
+		if (strncasecmp(line, key_tmo, tlen) == 0 &&
+		    line[tlen] == ':') {
+			req->timeout_s =
+				strtol(line + tlen + 1, NULL, 10);
 		}
 		char *eol = strstr(line, "\r\n");
 
@@ -153,6 +177,27 @@ static int parse_request(struct http_req *req, const char *hdr)
 			break;
 		}
 		line = eol + 2;
+	}
+
+query:
+	/* "?timeout=N" overrides the header when both appear (the
+	 * param is the per-call knob, the header the per-client
+	 * default). One-shot token check after the fixed name —
+	 * no strstr chains over untrusted input. */
+	if (q != NULL) {
+		q++;
+		while (*q != '\0') {
+			if (strncmp(q, "timeout=", 8) == 0) {
+				req->timeout_s = strtol(q + 8, NULL, 10);
+				break;
+			}
+			while (*q != '\0' && *q != '&') {
+				q++;
+			}
+			if (*q == '&') {
+				q++;
+			}
+		}
 	}
 	return 0;
 }
@@ -229,8 +274,8 @@ static void handle_msg(int client, struct http_req *req,
 		msg[--n] = '\0';
 	}
 
-	LOG_INF("/msg: \"%s\"", msg);
-	ui_notify_message(msg);
+	LOG_INF("/msg: \"%s\" (timeout %ld s)", msg, req->timeout_s);
+	ui_notify_message(msg, req->timeout_s);
 	respond(client, 200, "OK", "ok\n");
 }
 
@@ -265,8 +310,9 @@ static void handle_img(int client, struct http_req *req,
 		return;
 	}
 
-	LOG_INF("/img: %d B accepted", IMG_LEN);
-	ui_notify_image();
+	LOG_INF("/img: %d B accepted (timeout %ld s)", IMG_LEN,
+		req->timeout_s);
+	ui_notify_image(req->timeout_s);
 	respond(client, 200, "OK", "ok\n");
 }
 
@@ -307,6 +353,16 @@ static void serve_one(int client)
 
 	LOG_INF("%s %s (Content-Length: %ld, %zu B on wire so far)",
 		req.method, req.path, req.content_length, body_len);
+
+	/* timeout: absent (-1) or 0..TIMEOUT_MAX_S; a present but
+	 * out-of-range value is a 400 — silent clamping would let a
+	 * sender believe a garbage value took effect. */
+	if (req.timeout_s < -1 || req.timeout_s > TIMEOUT_MAX_S) {
+		LOG_WRN("timeout %ld out of range", req.timeout_s);
+		respond(client, 400, "Bad Request", "timeout 0..86400 s\n");
+		zsock_close(client);
+		return;
+	}
 
 	if (strcmp(req.path, "/msg") == 0) {
 		if (strcmp(req.method, "POST") != 0) {

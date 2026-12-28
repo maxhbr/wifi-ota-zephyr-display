@@ -76,6 +76,8 @@ static struct {
 	lv_obj_t *img_widget; /* the lv_image showing img_buf */
 	/* which page is under the (hidden) overlay right now */
 	lv_obj_t *page_current;
+	/* image overlay lifetime (NULL = none requested) */
+	lv_timer_t *img_timer;
 } ui;
 
 /* Cap so a chatty sender cannot exhaust the LVGL heap: past this,
@@ -149,27 +151,60 @@ static void img_x_cb(lv_event_t *e)
 {
 	lv_obj_t *img_page = lv_event_get_user_data(e);
 
+	/* pressing x also cancels a pending lifetime: the timer must
+	 * not fire later on a NEWER image (ui.img_timer dangles) */
+	if (ui.img_timer != NULL) {
+		lv_timer_delete(ui.img_timer);
+		ui.img_timer = NULL;
+	}
 	lv_obj_add_flag(img_page, LV_OBJ_FLAG_HIDDEN);
 }
 
-/* "x" clicked on a bubble: drop it. When that was the last one,
- * return to the status page (the board advertises its IP again).
- * Runs on the LVGL workqueue thread — no lvgl_lock needed inside
- * a callback, the glue holds it around input processing. */
-static void bubble_x_cb(lv_event_t *e)
+/* Lifetime elapsed on the image overlay: exactly as if x was
+ * pressed — reveal whichever page is current underneath. */
+static void img_timeout_cb(lv_timer_t *t)
 {
-	/* the bubble container arrives as user_data — no parent walk
-	 * that could break if the widget tree changes */
-	lv_obj_t *bubble = lv_event_get_user_data(e);
+	ARG_UNUSED(t);
 
-	/* delete from within the deleted object's own event tree must
-	 * go through the async variant (LVGL v9 rule) */
+	lv_obj_add_flag(ui.img_page, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* Shared bubble-drop path: called from the x click AND from a
+ * lifetime timeout — the two must behave identically. The bubble's
+ * lifetime timer (if any) hangs off it as user_data; dropping the
+ * bubble makes the timer moot (lv_obj_delete_async frees the
+ * object; the timer is deleted here to stop it firing on the
+ * freed pointer). Runs on the LVGL workqueue thread.
+ *
+ * When the last bubble goes, return to the status page (the board
+ * advertises its IP again). */
+static void bubble_drop(lv_obj_t *bubble)
+{
+	lv_timer_t *t = lv_obj_get_user_data(bubble);
+
+	if (t != NULL) {
+		lv_timer_delete(t);
+	}
 	lv_obj_delete_async(bubble);
 	ui.bubble_count--;
 
 	if (ui.bubble_count == 0) {
 		ui_show_page(ui.status_page);
 	}
+}
+
+/* "x" clicked on a bubble: drop it.
+ * Runs on the LVGL workqueue thread — no lvgl_lock needed inside
+ * a callback, the glue holds it around input processing. */
+static void bubble_x_cb(lv_event_t *e)
+{
+	bubble_drop(lv_event_get_user_data(e));
+}
+
+/* Lifetime elapsed: exactly as if x was pressed. */
+static void bubble_timeout_cb(lv_timer_t *t)
+{
+	bubble_drop(lv_timer_get_user_data(t));
 }
 
 int ui_init(const char *title)
@@ -253,7 +288,7 @@ int ui_init(const char *title)
 	return 0;
 }
 
-void ui_notify_message(const char *text)
+void ui_notify_message(const char *text, long timeout_s)
 {
 	/* No screen (display missing or ui_init failed) → nothing to
 	 * show; the server logs the message either way. */
@@ -312,9 +347,35 @@ void ui_notify_message(const char *text)
 		}
 	}
 
-	/* trim at the cap AFTER adding: drop the OLDEST bubble */
+	/* lifetime: one-shot lv_timer hung off the bubble as
+	 * user_data (bubble_drop deletes it if x wins the race).
+	 * timeout_s < 0 (absent) or 0 = persist forever. */
+	if (timeout_s > 0) {
+		lv_timer_t *t = lv_timer_create(bubble_timeout_cb,
+						timeout_s * MSEC_PER_SEC,
+						bubble);
+
+		if (t != NULL) {
+			lv_timer_set_repeat_count(t, 1);
+			lv_obj_set_user_data(bubble, t);
+		} else {
+			LOG_WRN("bubble timer alloc failed — persists");
+		}
+	}
+
+	/* trim at the cap AFTER adding: drop the OLDEST bubble. Its
+	 * lifetime timer is deleted with it via the shared path. */
 	while (ui.bubble_count >= UI_MSG_MAX) {
-		lv_obj_delete(lv_obj_get_child(ui.msg_list, 0));
+		lv_obj_t *oldest = lv_obj_get_child(ui.msg_list, 0);
+
+		if (oldest != NULL) {
+			lv_timer_t *t = lv_obj_get_user_data(oldest);
+
+			if (t != NULL) {
+				lv_timer_delete(t);
+			}
+			lv_obj_delete(oldest);
+		}
 		ui.bubble_count--;
 	}
 	ui.bubble_count++;
@@ -350,7 +411,7 @@ static lv_image_dsc_t img_dsc = {
 	.data = NULL, /* img_buf_get(), set on first use */
 };
 
-void ui_notify_image(void)
+void ui_notify_image(long timeout_s)
 {
 	/* No screen (display missing or ui_init failed) → nothing to
 	 * show; the server logs the upload either way. */
@@ -359,6 +420,14 @@ void ui_notify_image(void)
 	}
 
 	lvgl_lock();
+
+	/* a new /img resets the overlay lifetime wholesale: the
+	 * previous image's timer (if any) dies, then the new one's
+	 * is armed — the newest image owns the screen */
+	if (ui.img_timer != NULL) {
+		lv_timer_delete(ui.img_timer);
+		ui.img_timer = NULL;
+	}
 
 	/* first /img: build the overlay once */
 	if (ui.img_page == NULL) {
@@ -412,6 +481,19 @@ void ui_notify_image(void)
 	/* paint + raise: the overlay covers whichever page is current */
 	lv_obj_clear_flag(ui.img_page, LV_OBJ_FLAG_HIDDEN);
 	lv_obj_move_to_index(ui.img_page, -1);
+
+	/* lifetime: one-shot, fires like the x button. timeout_s < 0
+	 * (absent) or 0 = stays until a /msg, a /img, or x. */
+	if (timeout_s > 0 && ui.img_page != NULL) {
+		ui.img_timer = lv_timer_create(img_timeout_cb,
+					       timeout_s * MSEC_PER_SEC,
+					       NULL);
+		if (ui.img_timer != NULL) {
+			lv_timer_set_repeat_count(ui.img_timer, 1);
+		} else {
+			LOG_WRN("overlay timer alloc failed — persists");
+		}
+	}
 
 out:
 	lvgl_unlock();
