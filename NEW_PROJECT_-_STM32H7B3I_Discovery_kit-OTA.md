@@ -351,6 +351,66 @@ That closes the milestone list: every step of the OTA chain —
 bootloader, swap, over-the-air push, self-confirm, and now
 auto-revert of a bad image — is proven on the real board.
 
+## Milestone 6 (status display) and Milestone 7 (notification display)
+
+Milestone 6 put the board's own 480x272 TFT to work: LTDC + LVGL,
+RGB565, framebuffer auto-placed in SDRAM2. The status screen shows
+title, big WiFi verdict, State/SSID/IP rows; the heartbeat mirrors
+its state to it via `ui_update_wifi()` (strcmp-guarded labels, all
+LVGL under `lvgl_lock()`). Touch is wired by the board dts already
+(`ft5336` + `zephyr,lvgl-pointer-input`, both on by default) but
+unproven until a human touches the panel.
+
+The CO2 relay client (milestone 6, iteration 2) was removed again:
+its TCP fetch through the winc1500 offload exposed that the driver's
+TCP client path never delivers received data (connect ok, send ok,
+recv armed, zero delivery — see patch 0002's commit messages for the
+full diagnosis log). The board's role is decided: it is a
+NOTIFICATION DISPLAY, and the network direction it needs is the
+TCP *server* direction, which the milestone-7 work brings up first.
+
+### Milestone 7 plan (notification display, one commit per step)
+
+The board listens on TCP :8080 and serves two endpoints; before the
+first message arrives (and after the last one is dropped) it shows
+the WiFi status screen with its own IP so the sender knows where
+to POST:
+
+- `POST /msg` — body is plain text. Appends a chat-style bubble to
+  a scrollable message view; each bubble has an `x` (top right) to
+  drop it. New messages arrive at the bottom, older ones scroll up.
+- `POST /img` — body is an image. Shown fullscreen as a top-most
+  overlay with an `x` (top right) that returns to the messages.
+  It stays in foreground until a new `/msg` or `/img` arrives.
+  Image format: raw RGB565 (480x272x2 = 261120 B exactly — zero
+  decoder risk, the buffer lives in SDRAM2); a host helper script
+  does the conversion.
+
+Milestones (each verified before the next):
+
+7.1 TCP server bring-up: listen on :8080, accept one connection,
+    echo the request line, close. Proves the winc1500 server path
+    (listen/accept/recv-on-accepted-socket) — the first time this
+    bench exercises inbound TCP at all.
+7.2 HTTP skeleton: parse request line + Content-Length, route
+    /msg and /img, respond 200/404/413. Hand-rolled over plain
+    zsock sockets (the experimental in-tree HTTP_SERVER wants
+    sendmsg/recvmsg/poll-offload the winc1500 offload does not
+    implement).
+7.3 Chat view: scrollable column of bubbles, per-bubble x,
+    wired to /msg (first touch-verified screen).
+7.4 Image view: /img body -> SDRAM2 buffer -> fullscreen overlay
+    + x, foreground semantics.
+7.5 Host helper scripts (scripts/notify-msg, scripts/notify-img
+    incl. any-to-RGB565 conversion; curl-quality ergonomics).
+7.6 Version bump to v0.3.0 and a full OTA round-trip through the
+    proven chain as the closing exercise.
+
+Socket budget: the WINC1500 has 7 TCP sockets; 1 listen + 1 active
+client + SMP's UDP socket fits, but the accept loop must close
+aggressively (the ASF allocator never reuses low ids while higher
+ones are free).
+
 ## Repo bootstrap (mirror the zephyr-gps-tracker bench)
 
 Proven workflow to copy: west workspace at the repo root

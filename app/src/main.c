@@ -34,7 +34,6 @@
 #include "ui/ui.h"
 #include "wifi_credentials.h"
 #include "wifi_state.h"
-#include "co2.h"
 
 LOG_MODULE_REGISTER(main);
 
@@ -230,17 +229,6 @@ static void log_heartbeat(uint32_t uptime_s)
 	/* Mirror the state to the display (cheap when nothing changed —
 	 * the UI guards every label with strcmp). */
 	ui_update_wifi(state, WIFI_SSID, ip);
-
-	/* Same for the CO2 row: the co2 thread (src/co2.c, self-started)
-	 * polls the relay over its own TCP socket and main only renders
-	 * the mutex-guarded snapshot. The display must never silently
-	 * lie: co2_get_status keeps the last good ppm and flags it stale
-	 * on a failed fetch, so the row shows the number plus "(stale)"
-	 * instead of pretending it is fresh. */
-	struct app_co2_status co2;
-
-	co2_get_status(&co2);
-	ui_update_co2(co2.have_value ? co2.ppm : -1, co2.stale);
 }
 
 int main(void)
