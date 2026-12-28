@@ -37,7 +37,7 @@
 
 LOG_MODULE_REGISTER(main);
 
-#define APP_VERSION "v0.2.1-mcuboot-ota"
+#define APP_VERSION "v0.3.0-mcuboot-ota"
 
 static enum app_wifi_state state = APP_WIFI_DOWN;
 static struct net_mgmt_event_callback wifi_cb;
