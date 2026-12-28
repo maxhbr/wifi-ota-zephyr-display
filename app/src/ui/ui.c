@@ -227,10 +227,15 @@ int ui_init(const char *title)
 	lv_obj_set_pos(ui.msg_header, 12, 6);
 	lv_label_set_text(ui.msg_header, "-");
 
-	/* the scrollable bubble column */
+	/* the scrollable bubble column. Zero the themed padding so the
+	 * geometry below is exact: the full 480 px width belongs to the
+	 * bubbles (a padded container pushed the bubble x button past
+	 * the right edge — bench-noticed) and the scrollbar sits flush
+	 * at the panel border. */
 	ui.msg_list = lv_obj_create(ui.messages_page);
 	lv_obj_set_pos(ui.msg_list, 0, 28);
 	lv_obj_set_size(ui.msg_list, 480, 272 - 28);
+	lv_obj_set_style_pad_all(ui.msg_list, 0, 0);
 	lv_obj_set_flex_flow(ui.msg_list, LV_FLEX_FLOW_COLUMN);
 	/* left-aligned, top-to-bottom, new bubbles appear at the end */
 	lv_obj_set_flex_align(ui.msg_list, LV_FLEX_ALIGN_START,
@@ -270,7 +275,10 @@ void ui_notify_message(const char *text)
 	if (bubble == NULL) {
 		goto out;
 	}
-	lv_obj_set_width(bubble, 464);
+	/* 456 wide inside the 480 container: 12 px free both sides —
+	 * left for the chat look, right for the auto scrollbar so it
+	 * never sits on top of the x button */
+	lv_obj_set_width(bubble, 456);
 	lv_obj_set_height(bubble, LV_SIZE_CONTENT);
 	lv_obj_set_style_pad_all(bubble, 8, 0);
 	lv_obj_clear_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
@@ -284,7 +292,7 @@ void ui_notify_message(const char *text)
 	lv_obj_set_pos(label, 0, 0);
 	lv_label_set_text(label, text);
 	lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(label, 416);
+	lv_obj_set_width(label, 408);
 
 	/* the x: small button in the bubble's top-right corner */
 	lv_obj_t *x = lv_button_create(bubble);
@@ -293,7 +301,7 @@ void ui_notify_message(const char *text)
 		/* a bubble without an x is still a valid message */
 		LOG_WRN("x button alloc failed — bubble without drop");
 	} else {
-		lv_obj_set_pos(x, 424, 0);
+		lv_obj_set_pos(x, 416, 0);
 		lv_obj_set_size(x, 40, 32);
 		lv_obj_add_event_cb(x, bubble_x_cb, LV_EVENT_CLICKED, bubble);
 		lv_obj_t *x_label = lv_label_create(x);
@@ -361,6 +369,10 @@ void ui_notify_image(void)
 		}
 		lv_obj_set_size(ui.img_page, 480, 272);
 		lv_obj_center(ui.img_page);
+		/* zero the themed padding: the 480x272 image must fill the
+		 * overlay edge to edge, and the x button's 424..472 pin is
+		 * computed from the overlay's own coordinate origin */
+		lv_obj_set_style_pad_all(ui.img_page, 0, 0);
 		lv_obj_clear_flag(ui.img_page, LV_OBJ_FLAG_SCROLLABLE);
 
 		ui.img_widget = lv_image_create(ui.img_page);
