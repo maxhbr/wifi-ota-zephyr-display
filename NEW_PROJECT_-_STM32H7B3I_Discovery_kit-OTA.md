@@ -434,17 +434,40 @@ fixes, both in the patch series:
 BUF_CTR 2 -> 3 (commit 3d27873): steady state is 3 arms — SMP's
 permanent recv, the socket's rolling arm, one queued delivery.
 
-7.3 (commit 514851a) + 7.4 (f39923d) + 7.5 (901e8af) implemented,
-BENCH-BLOCKED: the first live /msg wedged the board running the
-16 KB LVGL heap build — bubble creation exhausted the pool,
-LVGL's malloc assert aborted the LVGL workqueue (the SYSTEM
-workqueue, CONFIG_LV_Z_RUN_LVGL_ON_WORKQUEUE) with lvgl_lock held,
-and every UI caller deadlocked; even SMP went dark. The fix is
-committed (27656d7: heap 48 KB + fail-soft bubble creation) but
-cannot ride OTA up — the wedged image takes neither upload nor
-reset. The board needs a host-side power-cycle (or `just flash`
-to reflash slot0 directly) before 7.3-7.5 can be live-verified
-and 7.6 (v0.3.0 closing round-trip) can run.
+7.3-7.6 DONE and network-verified live (the bench saga, three
+fixes deep — worth the archaeology):
+
+- Wedge #1: the first live /msg wedged the board — the 16 KB LVGL
+  heap exhausted on bubble creation, LVGL's malloc assert aborted
+  the LVGL workqueue WITH lvgl_lock held, every UI caller
+  deadlocked, SMP dark. Fix: heap 48 KB + fail-soft bubble
+  creation (27656d7). The wedged image takes neither OTA nor SMP
+  reset — recovery was host-side `just flash`.
+- Wedge #2: the heap fix shipped and the wedge REPRODUCED — first
+  /msg answered 200, seconds later all dark except the WINC chip
+  still completing TCP handshakes in hardware (connect() success
+  is NOT driver-thread life evidence). Root cause read out of the
+  kernel fatal path: Zephyr's default fatal handler is
+  arch_system_halt — ANY thread tripping the MPU stack guard
+  halts the whole CPU. The LVGL glue's render stack was 4 KB,
+  sized for label-only screens; the first bubble render (obj +
+  button + theme + flex scroll in one deep lv_timer_handler call)
+  overflowed it. Fix: render stack 8 KB (f6dc4f8). With it the
+  full flow runs clean: 5 bubbles, 413 oversize, two full-size
+  /img uploads, /msg-over-image overlay drop, SMP green after
+  every step.
+- 7.5 helper scripts (901e8af): scripts/notify.py (msg + img with
+  hand-rolled RGB565 packing) behind `just notify-msg` /
+  `just notify-img`.
+- 7.6 (79ff16a): v0.3.0 bump + closing OTA round-trip through the
+  proven chain — upload/test/reset, MCUboot swap, self-confirm
+  after wifi+DHCP; slot 0 = v0.3.0 [active|confirmed], v0.2.1
+  parked in slot 1, message flows through the new image.
+
+Still pending PHYSICAL verification (eyes + finger on the panel):
+bubbles rendering correctly, per-bubble x drops, image overlay
+fullscreen with x, touch responsiveness — the network side of
+each is proven; the visual side has never been seen.
 
 ## Repo bootstrap (mirror the zephyr-gps-tracker bench)
 
