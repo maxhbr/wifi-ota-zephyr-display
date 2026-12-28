@@ -38,6 +38,8 @@
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/socket.h>
 
+#include "ui/ui.h"
+
 LOG_MODULE_REGISTER(notify_server);
 
 #define PORT 8080
@@ -211,6 +213,7 @@ static void handle_msg(int client, struct http_req *req,
 	}
 
 	LOG_INF("/msg: \"%s\"", msg);
+	ui_notify_message(msg);
 	respond(client, 200, "OK", "ok\n");
 }
 

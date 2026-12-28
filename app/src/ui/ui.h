@@ -54,4 +54,17 @@ int ui_init(const char *title);
 void ui_update_wifi(enum app_wifi_state state, const char *ssid,
 		    const char *ip);
 
+/**
+ * @brief Append a notification message and flip to the messages page.
+ *
+ * Called by the notification server thread for each accepted
+ * POST /msg body (already trimmed + NUL-terminated by the server).
+ * Shows the messages page with the new bubble scrolled into view;
+ * past UI_MSG_MAX bubbles the oldest is dropped. Dropping the last
+ * bubble (its x) returns to the status page.
+ *
+ * @param text the message text (server already bounded it)
+ */
+void ui_notify_message(const char *text);
+
 #endif /* APP_UI_H_ */
