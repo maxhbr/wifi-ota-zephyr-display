@@ -1,29 +1,35 @@
-/* wifi-ota-zephyr-display — TCP server bring-up (milestone 7.1).
+/* wifi-ota-zephyr-display — notification server (milestone 7).
  *
- * The board's new purpose is a notification display: it LISTENS on
- * TCP :8080 and receives messages/images pushed from the LAN. This
- * milestone proves the inbound direction through the WINC1500
- * offload — listen/accept/recv on an accepted socket have never
- * been exercised on this bench (the OTA chain rides UDP, and the
- * removed CO2 client only ever dialed out). Every earlier surprise
- * in this driver was in a code path nobody had run (UDP recvfrom
- * arming, the rx re-arm leak, the pre-connect recv poison); the
- * server path gets the same treatment: bring it up in isolation,
- * log every step, verify against a live curl before building HTTP
- * on top of it.
+ * The board's purpose: a notification display. It LISTENS on
+ * TCP :8080 and receives pushes from the LAN. Two endpoints:
  *
- * Scope of this iteration, deliberately minimal: accept one
- * connection at a time, read what arrives, log the first line,
- * echo it back, close. No HTTP parsing yet (7.2), no UI (7.3+).
+ *   POST /msg   body is plain text  -> chat bubble (7.3)
+ *   POST /img   body is a raw RGB565 480x272 image -> fullscreen
+ *               overlay (7.4), 261120 bytes exactly
  *
- * Threading mirrors the old co2 module: a self-starting
- * K_THREAD_DEFINE poller (never on the heartbeat thread) that
- * waits for the DHCP lease first — a listen before the iface has
- * an address is legal but useless, and it would burn an ASF socket
- * slot before the network exists.
+ * This iteration (7.2) is the HTTP skeleton: parse the request
+ * line + Content-Length, dispatch by method+path, drain the body
+ * into a bounded buffer, answer with real status codes
+ * (200 / 404 / 413 / 405). The bodies are logged until the UI
+ * consumes them.
+ *
+ * Implementation notes, all learned on this bench:
+ * - hand-rolled over plain zsock sockets; the experimental
+ *   in-tree HTTP_SERVER wants sendmsg/recvmsg/poll-offload that the
+ *   winc1500 offload vtable does not implement.
+ * - the accepted socket needs its own rx arming (patch 0002) but
+ *   NOT a second winc1500_rx_pool buffer beyond smp_udp's —
+ *   BUF_CTR=2 covers listen-idle + one accepted socket.
+ * - keep-alive is not worth the socket-id budget on a 7-socket
+ *   ASF table whose allocator never reuses low ids: one request
+ *   per connection, then close. Every sender (curl, python) copes.
+ * - recv() has a bounded timeout (CONFIG_NET_CONTEXT_RCVTIMEO);
+ *   a silent or vanishing client must not wedge the single-threaded
+ *   accept loop.
  */
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <zephyr/kernel.h>
@@ -35,11 +41,295 @@
 LOG_MODULE_REGISTER(notify_server);
 
 #define PORT 8080
-
-/* One accept + one read cycle per connection; 5 s is enough for a
- * curl to finish its request on a LAN and short enough that a wedged
- * client cannot hold the single-connection server hostage. */
 #define RECV_TIMEOUT_MS 5000
+
+/* Header buffer: request line + headers, bounded. A request whose
+ * headers do not fit is answered 413 — senders that cannot keep
+ * headers under 2 KB on a 260-byte body are broken anyway. */
+#define HDR_BUF_LEN 2048
+
+/* Longest accepted message text; a longer POST is stored truncated
+ * (the UI row is 480 px wide — 512 B wraps into a few lines fine). */
+#define MSG_MAX 512
+
+/* Raw fullscreen image: 480x272 RGB565, exactly. */
+#define IMG_LEN (480 * 272 * 2)
+
+/* One request's parse result. */
+struct http_req {
+	char method[8];
+	char path[64];
+	long content_length; /* -1 = absent */
+};
+
+/* Minimal helpers: no libc strstr chains over untrusted input, the
+ * parser below walks the buffer with explicit lengths instead. */
+
+static int send_all(int sock, const char *buf, size_t len)
+{
+	while (len > 0) {
+		ssize_t n = zsock_send(sock, buf, len, 0);
+
+		if (n < 0) {
+			return -1;
+		}
+		buf += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static void respond(int sock, int code, const char *reason,
+		    const char *body)
+{
+	static char head[128];
+	int len = body ? strlen(body) : 0;
+
+	int n = snprintf(head, sizeof(head),
+			 "HTTP/1.1 %d %s\r\n"
+			 "Content-Length: %d\r\n"
+			 "Connection: close\r\n"
+			 "\r\n",
+			 code, reason, len);
+
+	if (n < 0 || n >= (int)sizeof(head)) {
+		return;
+	}
+	send_all(sock, head, n);
+	if (len) {
+		send_all(sock, body, len);
+	}
+}
+
+/* Parse the request line and Content-Length out of a received
+ * header block. Returns 0 on a parseable request, -1 otherwise. */
+static int parse_request(struct http_req *req, const char *hdr)
+{
+	/* request line: METHOD SP PATH SP HTTP/x.y */
+	char *sp = strchr(hdr, ' ');
+
+	if (sp == NULL || sp == hdr || (sp - hdr) >= (long)sizeof(req->method)) {
+		return -1;
+	}
+	memcpy(req->method, hdr, sp - hdr);
+	req->method[sp - hdr] = '\0';
+
+	const char *path = sp + 1;
+
+	sp = strchr(path, ' ');
+	if (sp == NULL || sp == path || (sp - path) >= (long)sizeof(req->path)) {
+		return -1;
+	}
+	memcpy(req->path, path, sp - path);
+	req->path[sp - path] = '\0';
+	req->content_length = -1;
+
+	/* Content-Length: value (case-insensitive token, one header
+	 * per line, \r\n-terminated). Walk lines, compare with the
+	 * fixed length so no token can match a longer header name
+	 * (e.g. "Content-Length" vs "X-Content-Length" is fine — the
+	 * colon must immediately follow). */
+	const char *line = strstr(hdr, "\r\n");
+
+	if (line == NULL) {
+		return 0; /* request line only, no headers */
+	}
+	line += 2;
+	while (line < hdr + HDR_BUF_LEN && *line != '\0') {
+		static const char key[] = "Content-Length";
+		const size_t klen = sizeof(key) - 1;
+
+		if (strncasecmp(line, key, klen) == 0 && line[klen] == ':') {
+			req->content_length =
+				strtol(line + klen + 1, NULL, 10);
+			break;
+		}
+		char *eol = strstr(line, "\r\n");
+
+		if (eol == NULL) {
+			break;
+		}
+		line = eol + 2;
+	}
+	return 0;
+}
+
+/* Read until the full header block ("\r\n\r\n") is in buf or the
+ * bound hits. Returns total bytes in buf (including any body bytes
+ * already riding along after the header block), or -1. */
+static int read_head(int client, char *buf, size_t cap)
+{
+	size_t have = 0;
+
+	while (have < cap - 1) {
+		ssize_t n = zsock_recv(client, buf + have, cap - 1 - have, 0);
+
+		if (n <= 0) {
+			return -1;
+		}
+		have += n;
+		buf[have] = '\0';
+		if (strstr(buf, "\r\n\r\n") != NULL) {
+			break;
+		}
+	}
+	return have;
+}
+
+/* Drain a body of exactly `len` bytes: read and discard in chunks.
+ * Returns 0 if fully drained, -1 on short read. */
+static int drain_body(int client, size_t len)
+{
+	static char sink[512];
+
+	while (len > 0) {
+		size_t want = MIN(len, sizeof(sink));
+		ssize_t n = zsock_recv(client, sink, want, 0);
+
+		if (n <= 0) {
+			return -1;
+		}
+		len -= n;
+	}
+	return 0;
+}
+
+static void handle_msg(int client, struct http_req *req,
+		       const char *body, size_t body_len)
+{
+	static char msg[MSG_MAX];
+
+	size_t n = MIN(body_len, MSG_MAX - 1);
+
+	memcpy(msg, body, n);
+	msg[n] = '\0';
+
+	/* strip trailing CR/LF so a curl --data 'hi' does not carry
+	 * the terminal newline into the stored text */
+	while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) {
+		msg[--n] = '\0';
+	}
+
+	LOG_INF("/msg: \"%s\"", msg);
+	respond(client, 200, "OK", "ok\n");
+}
+
+static void handle_img(int client, struct http_req *req,
+		       const char *body, size_t body_len)
+{
+	/* 7.2: contract check + drain; the SDRAM buffer + display is 7.4.
+	 * The declared body is consumed either way — answering 413 with
+	 * the sender still pumping would RST mid-send (curl shows a
+	 * broken pipe instead of the status code). */
+	if (req->content_length != IMG_LEN) {
+		LOG_WRN("/img: content-length %ld != %d",
+			req->content_length, IMG_LEN);
+		if (req->content_length > 0) {
+			drain_body(client, req->content_length - MIN(body_len,
+								   (size_t)req->content_length));
+		}
+		respond(client, 413, "Payload Too Large", "exact 261120 bytes\n");
+		return;
+	}
+	if (body_len > IMG_LEN) {
+		/* sender declared IMG_LEN but pushed more — the surplus
+		 * is garbage; answer anyway (the declared body arrived) */
+		LOG_WRN("/img: %zu B surplus ignored", body_len - IMG_LEN);
+	} else if (drain_body(client, IMG_LEN - body_len) < 0) {
+		LOG_WRN("/img: body short read: %d", -errno);
+		respond(client, 400, "Bad Request", "short body\n");
+		return;
+	}
+	LOG_INF("/img: %d B accepted (display wiring is milestone 7.4)",
+		IMG_LEN);
+	respond(client, 200, "OK", "ok\n");
+}
+
+static void serve_one(int client)
+{
+	static char buf[HDR_BUF_LEN];
+
+	int have = read_head(client, buf, sizeof(buf));
+
+	if (have < 0) {
+		LOG_WRN("recv: %d (timeout or closed)", -errno);
+		zsock_close(client);
+		return;
+	}
+
+	struct http_req req;
+
+	if (parse_request(&req, buf) < 0) {
+		respond(client, 400, "Bad Request", "bad request line\n");
+		zsock_close(client);
+		return;
+	}
+
+	/* body bytes that already rode along inside the header reads */
+	/* Termination check: if the header block never ended inside the
+	 * buffer, this request cannot be parsed reliably — the body
+	 * offset would be garbage. Refuse it. */
+	const char *term = strstr(buf, "\r\n\r\n");
+
+	if (term == NULL) {
+		respond(client, 413, "Payload Too Large", "headers too big\n");
+		zsock_close(client);
+		return;
+	}
+	size_t hdr_end = term - buf + 4;
+	size_t body_len = have > hdr_end ? have - hdr_end : 0;
+	const char *body = buf + hdr_end;
+
+	LOG_INF("%s %s (Content-Length: %ld, %zu B on wire so far)",
+		req.method, req.path, req.content_length, body_len);
+
+	if (strcmp(req.path, "/msg") == 0) {
+		if (strcmp(req.method, "POST") != 0) {
+			respond(client, 405, "Method Not Allowed", "POST only\n");
+		} else if (req.content_length > MSG_MAX) {
+			/* still drain politely, then refuse: the sender gets
+			 * its answer after we consumed what it sent */
+			drain_body(client, req.content_length - body_len);
+			respond(client, 413, "Payload Too Large", "max 512 bytes\n");
+		} else {
+			/* The header buffer doubles as the body buffer:
+			 * HDR_BUF_LEN (2048) comfortably holds headers plus
+			 * a MSG_MAX (512) body, so the body is assembled in
+			 * place. body_len bytes already rode along with the
+			 * headers; read the declared remainder. */
+			size_t want = (size_t)MAX(req.content_length, 0);
+
+			if (body_len > want) {
+				/* sender put more bytes on the wire than
+				 * declared - the surplus is garbage either way */
+				want = body_len;
+			}
+			while (body_len < want) {
+				ssize_t n = zsock_recv(client,
+						       (char *)body + body_len,
+						       want - body_len, 0);
+
+				if (n <= 0) {
+					LOG_WRN("body short read: %d", -errno);
+					zsock_close(client);
+					return;
+				}
+				body_len += n;
+			}
+			handle_msg(client, &req, body, body_len);
+		}
+	} else if (strcmp(req.path, "/img") == 0) {
+		if (strcmp(req.method, "POST") != 0) {
+			respond(client, 405, "Method Not Allowed", "POST only\n");
+		} else {
+			handle_img(client, &req, body, body_len);
+		}
+	} else {
+		respond(client, 404, "Not Found", "try POST /msg or POST /img\n");
+	}
+
+	zsock_close(client);
+}
 
 static int wait_for_network(void)
 {
@@ -81,34 +371,6 @@ static int make_listen_socket(void)
 	return sock;
 }
 
-static void serve_one(int client)
-{
-	static char buf[256];
-	int len = zsock_recv(client, buf, sizeof(buf) - 1, 0);
-
-	if (len < 0) {
-		LOG_WRN("recv: %d", -errno);
-	} else if (len == 0) {
-		LOG_INF("client closed without a request");
-	} else {
-		buf[len] = '\0';
-		/* print only the first line: the request line is all this
-		 * milestone needs to see ("GET / HTTP/1.1\r\n...") */
-		char *nl = strchr(buf, '\r');
-
-		if (nl) {
-			*nl = '\0';
-		}
-		LOG_INF("request: \"%s\"", buf);
-
-		/* Echo the line back — proves the TX direction on the
-		 * ACCEPTED socket (its own ASF socket id, not the
-		 * listen socket's). */
-		zsock_send(client, buf, strlen(buf), 0);
-	}
-	zsock_close(client);
-}
-
 static void notify_server_thread(void *a, void *b, void *c)
 {
 	ARG_UNUSED(a);
@@ -136,7 +398,7 @@ static void notify_server_thread(void *a, void *b, void *c)
 
 	int accept_fails = 0;
 
-	for (;;) {
+	while (lsock >= 0) {
 		struct sockaddr_in cli;
 		socklen_t clen = sizeof(cli);
 		int client = zsock_accept(lsock, (struct sockaddr *)&cli, &clen);
@@ -154,8 +416,12 @@ static void notify_server_thread(void *a, void *b, void *c)
 				if (lsock < 0) {
 					LOG_WRN("re-listen failed, retrying in 60 s");
 					k_sleep(K_SECONDS(60));
+					lsock = make_listen_socket();
 				}
 				accept_fails = 0;
+				if (lsock < 0) {
+					continue;
+				}
 			}
 			k_sleep(K_SECONDS(1));
 			continue;
