@@ -35,10 +35,37 @@ sockets keep arming recvfrom() so replies carry the peer address).
 Bench evidence (M7.2 image, live): with this patch the full
 261120-byte /img POST drains to 200; without it, the transfer
 stalls at ~61 KB and times out.
+
+v2 (same patch, bench-hardened): the plain rolling re-arm deadlocked
+at 64 KB — exactly the chip's TCP rx window — because the re-arm
+after delivery N+1 could not allocate: the rx pool's buffers were
+held by smp_udp's permanent arm, the socket's own rolling arm, and
+the delivery still queued in recv_q. The app then blocked in recv()
+waiting for data that could only arrive via an arm nobody could
+post. Fix: a deferred-retry sweep in the driver's event thread —
+a failed/deferred re-arm sets needs_rearm and winc1500_thread
+re-attempts once per tick (1 ms), so the arm recovers the moment
+the app drains the queued pkt and the buffer returns to the pool.
+A recv reply with no buffer (connection closed/error) clears the
+flag — no churn on dead sockets.
 ---
---- a/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-28 10:07:56.408285437 +0100
-+++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-28 10:07:56.346090780 +0100
-@@ -603,6 +603,31 @@
+--- a/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-28 10:14:42.262533994 +0100
++++ b/drivers/wifi/winc1500/wifi_winc1500.c	2026-12-28 10:14:42.110031667 +0100
+@@ -162,6 +162,13 @@
+ 	 * re-arm nor close may unref it a second time.
+ 	 */
+ 	bool				rx_armed;
++	/* A rolling re-arm (patch 0003) that could not allocate an rx
++	 * buffer right after a delivery — the rx pool was momentarily
++	 * exhausted by the delivered pkt still sitting in the socket
++	 * layer's recv_q. winc1500_thread retries the arm every loop
++	 * tick while this is set, so the arm recovers as soon as the
++	 * app drains (and frees) the queued pkt. */
++	bool				needs_rearm;
+ 	int				ret_code;
+ 	struct k_sem			wait_sem;
+ };
+@@ -603,6 +610,31 @@
   * This function is called when user wants to receive data from peer
   * host.
   */
@@ -70,7 +97,7 @@ stalls at ~61 KB and times out.
  static int winc1500_recv(struct net_context *context,
  			 net_context_recv_cb_t cb,
  			 int32_t timeout,
-@@ -652,16 +677,8 @@
+@@ -652,16 +684,8 @@
  	 * into the rx pkt). TCP keeps recv(): a connected stream socket
  	 * has a known peer and no per-datagram source to report.
  	 */
@@ -89,7 +116,7 @@ stalls at ~61 KB and times out.
  	LOG_DBG("arm recv: socket %d cb %p -> %d", socket, cb, ret);
  	if (ret) {
  		LOG_ERR("recv error %d %s!",
-@@ -943,7 +960,43 @@
+@@ -943,7 +967,54 @@
  				    NULL, NULL,
  				    0,
  				    sd->recv_user_data);
@@ -114,22 +141,92 @@ stalls at ~61 KB and times out.
 +		 * cleared above), so nothing double-frees here.
 +		 */
 +		if (sd->recv_cb && sd->context != NULL &&
-+		    net_context_get_state(sd->context) == NET_CONTEXT_CONNECTED &&
-+		    prepare_pkt(sd) == 0) {
-+			if (winc_arm_chip_recv(sd, sock, 0) != 0) {
-+				/* The chip refused (e.g. its socket table
-+				 * entry is gone). Release the arm; the
-+				 * next socket-layer recv/send re-arm
-+				 * retries. */
-+				LOG_WRN("re-arm recv failed: socket %d", sock);
-+				sd->rx_armed = false;
-+				net_pkt_unref(sd->rx_pkt);
-+				sd->rx_pkt = NULL;
-+				sd->pkt_buf = NULL;
++		    net_context_get_state(sd->context) == NET_CONTEXT_CONNECTED) {
++			if (prepare_pkt(sd) == 0) {
++				if (winc_arm_chip_recv(sd, sock, 0) != 0) {
++					/* The chip refused (e.g. its socket
++					 * table entry is gone). Release
++					 * the arm; winc1500_thread's
++					 * retry sweep will re-attempt
++					 * while recv_cb stays set. */
++					LOG_WRN("re-arm recv refused: socket %d", sock);
++					sd->rx_armed = false;
++					net_pkt_unref(sd->rx_pkt);
++					sd->rx_pkt = NULL;
++					sd->pkt_buf = NULL;
++					sd->needs_rearm = true;
++				} else {
++					LOG_DBG("re-arm recv: socket %d", sock);
++				}
 +			} else {
-+				LOG_DBG("re-arm recv: socket %d", sock);
++				/* rx pool exhausted by the delivered pkt
++				 * still queued in recv_q: defer to the
++				 * driver thread's retry sweep — it fires
++				 * as soon as the app drains that pkt and
++				 * the buffer returns to the pool. */
++				LOG_DBG("re-arm deferred: socket %d", sock);
++				sd->needs_rearm = true;
  			}
 +		}
  	} else if (pstrRx->pu8Buffer == NULL) {
  		if (pstrRx->s16BufferSize == SOCK_ERR_CONN_ABORTED) {
  			/* The armed receive dies with the connection;
+@@ -969,6 +1040,8 @@
+ 		LOG_WRN("recv died: socket %d status %d", sock,
+ 			pstrRx->s16BufferSize);
+ 		sd->rx_armed = false;
++		/* no point re-arming a dead socket from the sweep */
++		sd->needs_rearm = false;
+ 		net_pkt_unref(sd->rx_pkt);
+ 		sd->rx_pkt = NULL;
+ 		sd->pkt_buf = NULL;
+@@ -1133,6 +1206,40 @@
+ #endif /* LOG_LEVEL > LOG_LEVEL_OFF */
+ }
+ 
++/* Deferred-retry sweep: sockets whose rolling re-arm could not
++ * allocate (rx pool exhausted) or was refused get re-armed here,
++ * once per loop tick. This is what un-wedges a TCP drain that
++ * stalls with the chip window full: the app freeing the queued
++ * pkt returns a buffer to the pool, and the sweep posts the next
++ * recv without waiting for an event that would never come. */
++static void winc_rearm_sweep(void)
++{
++	for (SOCKET sock = 0; sock < WINC1500_SOCK_MAX; sock++) {
++		struct socket_data *sd = &w1500_data.socket_data[sock];
++
++		if (!sd->needs_rearm || sd->rx_armed ||
++		    sd->recv_cb == NULL || sd->context == NULL ||
++		    net_context_get_state(sd->context) != NET_CONTEXT_CONNECTED) {
++			if (sd->needs_rearm && sd->recv_cb == NULL) {
++				/* socket went away while deferred — stop */
++				sd->needs_rearm = false;
++			}
++			continue;
++		}
++		if (prepare_pkt(sd) == 0) {
++			if (winc_arm_chip_recv(sd, sock, 0) == 0) {
++				LOG_DBG("sweep re-arm: socket %d", sock);
++				sd->needs_rearm = false;
++			} else {
++				sd->rx_armed = false;
++				net_pkt_unref(sd->rx_pkt);
++				sd->rx_pkt = NULL;
++				sd->pkt_buf = NULL;
++			}
++		}
++	}
++}
++
+ static void winc1500_thread(void *p1, void *p2, void *p3)
+ {
+ 	ARG_UNUSED(p1);
+@@ -1143,6 +1250,8 @@
+ 		while (m2m_wifi_handle_events(NULL) != 0) {
+ 		}
+ 
++		winc_rearm_sweep();
++
+ 		k_sleep(K_MSEC(1));
+ 	}
+ }
