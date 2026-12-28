@@ -126,6 +126,19 @@ env:
 run *args: build
     @echo "built; flash from the host with: just flash"
 
+# Push a chat bubble to the board (POST /msg). The board's IP is
+# the DHCP lease; find it on the status page or in the boot log.
+#   just notify-msg 192.168.1.76 hello display
+notify-msg ip *text:
+    python3 scripts/notify.py msg {{ ip }} {{ text }}
+
+# Push a fullscreen image (POST /img, converted to raw RGB565
+# 480x272 by the script — Pillow opens anything). Stays on the
+# panel until the next /img, a /msg, or its x button.
+#   just notify-img 192.168.1.76 photo.jpg
+notify-img ip path:
+    python3 scripts/notify.py img {{ ip }} {{ path }}
+
 # Dump the signed app image header/TLVs (version, signature) —
 # the quick check that the OTA payload is what we think it is
 imginfo:
